@@ -1,6 +1,6 @@
 [package]
 name = "hartii-kawpow"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
 description = "KawPoW GPU miner for Quai's SOAP KawPoW lane (Vulkan compute, per-period kernel generation). Zero crates."

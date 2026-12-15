@@ -39,6 +39,8 @@ BENCH OPTIONS
 
 MINE OPTIONS
   --pass P           pool password (default x)
+  --lock L           LMT lockup preference for hartii-miner / go-quai stratum: 0, 1 (3m), 2 (6m), 3 (12m)
+  --floor BPS        optional UnlockDesk auto-sell discount floor in bps (0..3000, appended to stratum password)
   --dry-run          connect and mine, validate shares on the CPU, but NEVER send mining.submit
 ";
 
@@ -223,7 +225,12 @@ fn cmd_mine(a: &Args) {
     let pool = a.kv.get("pool").cloned().unwrap_or_else(|| die("--pool host:port is required"));
     let pool = pool.trim_start_matches("stratum+tcp://").trim_start_matches("tcp://").to_string();
     let user = a.kv.get("user").cloned().unwrap_or_else(|| die("--user <quai address>.<worker> is required"));
-    let pass = a.kv.get("pass").cloned().unwrap_or_else(|| "x".into());
+    let base_pass = a.kv.get("pass").cloned().unwrap_or_else(|| "x".into());
+    let floor_bps = match a.kv.get("floor") {
+        Some(v) => Some(v.parse::<u32>().unwrap_or_else(|_| die("--floor must be an integer in 0..3000"))),
+        None => None,
+    };
+    let pass = stratum::build_pass(&base_pass, a.kv.get("lock").map(|s| s.as_str()), floor_bps).unwrap_or_else(|e| die(&e));
     let json = a.flag("json");
     let pr = printer(json);
     let vk = open_vk(a);
@@ -238,8 +245,8 @@ fn cmd_mine(a: &Args) {
     let shared = Arc::new(Shared { writer: Mutex::new(None), next_id: AtomicU64::new(100), pending: Mutex::new(HashMap::new()), accepted: AtomicU64::new(0), rejected: AtomicU64::new(0), user: user.clone(), dry_run: dry });
     let (job_tx, job_rx) = channel::<Job>();
     let stop = Arc::new(AtomicBool::new(false));
-    // jobs remember their header hash for the submit params
-    let headers: Arc<Mutex<HashMap<String, [u8; 32]>>> = Arc::new(Mutex::new(HashMap::new()));
+    // bounded FIFO ring of recent job header hashes so job #65 never wipes the active job
+    let headers: Arc<Mutex<stratum::JobHeaders>> = Arc::new(Mutex::new(stratum::JobHeaders::default()));
 
     let (sh, st, pr2, hd) = (shared.clone(), stop.clone(), pr.clone(), headers.clone());
     let miner_thread = std::thread::spawn(move || {
@@ -250,7 +257,7 @@ fn cmd_mine(a: &Args) {
                     pr2(&Event::Log(format!("dry-run: share for job {} NOT submitted", s.job_id)));
                     return;
                 }
-                let hh = hd.lock().unwrap().get(&s.job_id).cloned();
+                let hh = hd.lock().unwrap().get(&s.job_id);
                 let Some(hh) = hh else { return };
                 let id = sh.next_id.fetch_add(1, Ordering::SeqCst);
                 sh.pending.lock().unwrap().insert(id, s.job_id.clone());
@@ -277,11 +284,15 @@ fn cmd_mine(a: &Args) {
     pr(&Event::Log(format!("hartii-kawpow {} -> {} as {}{}", env!("CARGO_PKG_VERSION"), pool, user, if dry { " [DRY RUN: nothing is ever submitted]" } else { "" })));
     let mut backoff = 2u64;
     while !stop.load(Ordering::SeqCst) {
+        let session_started = std::time::Instant::now();
         match session(&pool, &user, &pass, &shared, &headers, &job_tx, &pr, &stop) {
             Ok(()) => {}
             Err(e) => pr(&Event::Error(format!("pool session: {}", e))),
         }
         *shared.writer.lock().unwrap() = None;
+        if session_started.elapsed() >= Duration::from_secs(30) {
+            backoff = 2;
+        }
         if stop.load(Ordering::SeqCst) {
             break;
         }
@@ -303,7 +314,7 @@ fn cmd_mine(a: &Args) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn session(pool: &str, user: &str, pass: &str, sh: &Arc<Shared>, headers: &Arc<Mutex<HashMap<String, [u8; 32]>>>, job_tx: &std::sync::mpsc::Sender<Job>, pr: &impl Fn(&Event), stop: &Arc<AtomicBool>) -> Result<(), String> {
+fn session(pool: &str, user: &str, pass: &str, sh: &Arc<Shared>, headers: &Arc<Mutex<stratum::JobHeaders>>, job_tx: &std::sync::mpsc::Sender<Job>, pr: &impl Fn(&Event), stop: &Arc<AtomicBool>) -> Result<(), String> {
     use std::net::ToSocketAddrs;
     let addr = pool.to_socket_addrs().map_err(|e| format!("resolve {}: {}", pool, e))?.next().ok_or("no address")?;
     let sock = TcpStream::connect_timeout(&addr, Duration::from_secs(10)).map_err(|e| format!("connect {}: {}", pool, e))?;
@@ -335,10 +346,7 @@ fn session(pool: &str, user: &str, pass: &str, sh: &Arc<Shared>, headers: &Arc<M
                 };
                 {
                     let mut h = headers.lock().unwrap();
-                    if h.len() > 64 {
-                        h.clear();
-                    }
-                    h.insert(job_id.clone(), header_hash);
+                    h.insert(job_id.clone(), header_hash, 64);
                 }
                 let _ = job_tx.send(stratum::make_job(job_id, header_hash, tg, height, clean, en));
             }

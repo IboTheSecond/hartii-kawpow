@@ -93,9 +93,90 @@ pub fn make_job(job_id: String, header_hash: [u8; 32], target: [u8; 32], height:
     Job { id: job_id, header_hash, target, height, clean, en_value: en.0, en_bits: en.1 }
 }
 
+/// Normalize LMT lock option ("0".."3" or "3m"/"6m"/"12m") to canonical lock byte 0..=3.
+pub fn parse_lock_tier(raw: &str) -> Result<u8, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "0" | "none" | "0m" => Ok(0),
+        "1" | "3m" => Ok(1),
+        "2" | "6m" => Ok(2),
+        "3" | "12m" => Ok(3),
+        other => Err(format!("invalid --lock '{}': use 0, 1 (3m), 2 (6m), or 3 (12m)", other)),
+    }
+}
+
+/// Compose Stratum password combining optional base password, LMT lock tier (`lock=N`), and auto-sell floor (`floor=BPS`).
+pub fn build_pass(base: &str, lock: Option<&str>, floor_bps: Option<u32>) -> Result<String, String> {
+    let mut parts: Vec<String> = Vec::new();
+    let b = base.trim();
+    if !b.is_empty() && b != "x" {
+        parts.push(b.to_string());
+    }
+    if let Some(l) = lock {
+        let byte = parse_lock_tier(l)?;
+        parts.push(format!("lock={}", byte));
+    }
+    if let Some(f) = floor_bps {
+        if f > 3000 {
+            return Err(format!("invalid --floor {}: maximum auto-sell discount floor is 3000 bps (30%)", f));
+        }
+        parts.push(format!("floor={}", f));
+    }
+    if parts.is_empty() {
+        Ok(if b.is_empty() { "x".into() } else { b.to_string() })
+    } else {
+        Ok(parts.join(","))
+    }
+}
+
+/// Bounded FIFO job-header ring so reaching 64 jobs never wipes the active or just-preceding job header.
+#[derive(Default)]
+pub struct JobHeaders {
+    order: std::collections::VecDeque<String>,
+    map: std::collections::HashMap<String, [u8; 32]>,
+}
+impl JobHeaders {
+    pub fn insert(&mut self, job_id: String, header_hash: [u8; 32], cap: usize) {
+        if !self.map.contains_key(&job_id) {
+            while self.order.len() >= cap.max(4) {
+                if let Some(old) = self.order.pop_front() {
+                    self.map.remove(&old);
+                }
+            }
+            self.order.push_back(job_id.clone());
+        }
+        self.map.insert(job_id, header_hash);
+    }
+    pub fn get(&self, job_id: &str) -> Option<[u8; 32]> {
+        self.map.get(job_id).copied()
+    }
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lmt_pass_and_fifo_headers() {
+        assert_eq!(build_pass("x", None, None).unwrap(), "x");
+        assert_eq!(build_pass("x", Some("12m"), Some(1200)).unwrap(), "lock=3,floor=1200");
+        assert_eq!(build_pass("d=65536", Some("6m"), None).unwrap(), "d=65536,lock=2");
+        assert!(build_pass("x", Some("9m"), None).is_err());
+        assert!(build_pass("x", Some("3"), Some(3500)).is_err());
+
+        let mut ring = JobHeaders::default();
+        for i in 0..70u32 {
+            ring.insert(format!("j{}", i), [i as u8; 32], 64);
+        }
+        assert_eq!(ring.len(), 64);
+        assert!(ring.get("j0").is_none());
+        assert_eq!(ring.get("j69"), Some([69u8; 32]));
+        assert_eq!(ring.get("j68"), Some([68u8; 32]));
+    }
     #[test]
     fn notify_and_response() {
         let h = "ab".repeat(32);

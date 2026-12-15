@@ -8,9 +8,56 @@ use std::ptr::{null, null_mut};
 pub type Handle = u64;
 pub type VkResult = i32;
 
+#[cfg(windows)]
 extern "system" {
     fn LoadLibraryW(name: *const u16) -> *mut c_void;
     fn GetProcAddress(h: *mut c_void, name: *const c_char) -> *mut c_void;
+}
+
+#[cfg(unix)]
+#[cfg_attr(target_os = "linux", link(name = "dl"))]
+extern "C" {
+    fn dlopen(filename: *const c_char, flags: i32) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+}
+
+#[cfg(windows)]
+unsafe fn open_vulkan_loader() -> Result<(*mut c_void, *const c_void), String> {
+    let wname: Vec<u16> = "vulkan-1.dll\0".encode_utf16().collect();
+    let lib = LoadLibraryW(wname.as_ptr());
+    if lib.is_null() {
+        return Err("vulkan-1.dll not found: install a Vulkan driver".into());
+    }
+    let p = GetProcAddress(lib, c"vkGetInstanceProcAddr".as_ptr());
+    if p.is_null() {
+        return Err("vkGetInstanceProcAddr missing".into());
+    }
+    Ok((lib, p))
+}
+
+#[cfg(unix)]
+unsafe fn open_vulkan_loader() -> Result<(*mut c_void, *const c_void), String> {
+    const RTLD_NOW: i32 = 2;
+    let candidates: &[&CStr] = if cfg!(target_os = "macos") {
+        &[c"libvulkan.1.dylib", c"libvulkan.dylib", c"libMoltenVK.dylib"]
+    } else {
+        &[c"libvulkan.so.1", c"libvulkan.so"]
+    };
+    let mut lib = null_mut();
+    for cand in candidates {
+        lib = dlopen(cand.as_ptr(), RTLD_NOW);
+        if !lib.is_null() {
+            break;
+        }
+    }
+    if lib.is_null() {
+        return Err("libvulkan not found: install a Vulkan loader/driver (e.g. libvulkan1 / mesa-vulkan-drivers)".into());
+    }
+    let p = dlsym(lib, c"vkGetInstanceProcAddr".as_ptr());
+    if p.is_null() {
+        return Err("vkGetInstanceProcAddr missing from libvulkan".into());
+    }
+    Ok((lib, p))
 }
 
 pub const SUCCESS: i32 = 0;
@@ -442,15 +489,7 @@ impl Vk {
     /// Open the Vulkan loader and create a compute device on physical device number `want` (0 = first).
     pub fn new(want: usize) -> Result<Vk, String> {
         unsafe {
-            let wname: Vec<u16> = "vulkan-1.dll\0".encode_utf16().collect();
-            let lib = LoadLibraryW(wname.as_ptr());
-            if lib.is_null() {
-                return Err("vulkan-1.dll not found: install a Vulkan driver".into());
-            }
-            let p = GetProcAddress(lib, c"vkGetInstanceProcAddr".as_ptr());
-            if p.is_null() {
-                return Err("vkGetInstanceProcAddr missing".into());
-            }
+            let (lib, p) = open_vulkan_loader()?;
             let gipa: unsafe extern "system" fn(usize, *const c_char) -> *const c_void = std::mem::transmute(p);
             macro_rules! g {
                 ($inst:expr, $name:expr, $t:ty) => {{

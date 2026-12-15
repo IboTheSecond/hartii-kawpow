@@ -21,6 +21,12 @@ pub fn find_glslc(explicit: Option<&str>) -> Result<PathBuf, String> {
         }
     }
     cands.push("/usr/bin/glslc".into());
+    cands.push("/usr/local/bin/glslc".into());
+    if let Ok(rd) = std::fs::read_dir("/opt/vulkan-sdk") {
+        for e in rd.flatten() {
+            cands.push(e.path().join("x86_64").join("bin").join("glslc"));
+        }
+    }
     cands.push("glslc".into());
     for c in &cands {
         if c.is_absolute() && c.exists() {

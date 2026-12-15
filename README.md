@@ -1,4 +1,4 @@
-# hartii-kawpow 0.1.0 (BETA)
+# hartii-kawpow 0.1.1 (BETA)
 
 > **Beta.** Verified bit-exact against go-quai's KawPoW and real Ravencoin blocks, and 88/88 shares accepted by
 > `hartii-miner`'s KawPoW lane in a local end-to-end test. It has **not** yet mined the full current-epoch DAG
