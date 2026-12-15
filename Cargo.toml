@@ -1,0 +1,18 @@
+[package]
+name = "hartii-kawpow"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "KawPoW GPU miner for Quai's SOAP KawPoW lane (Vulkan compute, per-period kernel generation). Zero crates."
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+debug = false
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[profile.test]
+opt-level = 3
