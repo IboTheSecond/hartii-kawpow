@@ -216,6 +216,12 @@ fn cmd_mine(a: &Args) {
     let pr = printer(json);
     let vk = open_vk(a);
     let opts = miner_opts(a);
+    let mut opts = opts;
+    if let Some(mb) = a.num::<u64>("test-dag-mb") {
+        // TEST ONLY: synthetic small DAG so a pool flow can be exercised without the 6 GiB epoch DAG. Mix hashes will NOT verify on a real node.
+        opts.fixed_dag = Some((622, 4 << 20, mb << 20));
+        pr(&Event::Log(format!("TEST MODE: synthetic {} MiB DAG, shares are not valid on the real network", mb)));
+    }
     let dry = a.flag("dry-run");
     let shared = Arc::new(Shared { writer: Mutex::new(None), next_id: AtomicU64::new(100), pending: Mutex::new(HashMap::new()), accepted: AtomicU64::new(0), rejected: AtomicU64::new(0), user: user.clone(), dry_run: dry });
     let (job_tx, job_rx) = channel::<Job>();
