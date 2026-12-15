@@ -254,10 +254,12 @@ fn cmd_mine(a: &Args) {
                 }
             }
         }, st.clone());
+        let failed = r.is_err();
         if let Err(e) = r {
             pr2(&Event::Error(e));
         }
         st.store(true, Ordering::SeqCst);
+        failed
     });
 
     pr(&Event::Log(format!("hartii-kawpow {} -> {} as {}{}", env!("CARGO_PKG_VERSION"), pool, user, if dry { " [DRY RUN: nothing is ever submitted]" } else { "" })));
@@ -281,8 +283,11 @@ fn cmd_mine(a: &Args) {
         backoff = (backoff * 2).min(30);
     }
     drop(job_tx);
-    let _ = miner_thread.join();
+    let failed = miner_thread.join().unwrap_or(true);
     pr(&Event::Log(format!("stopped: accepted {} rejected {}", shared.accepted.load(Ordering::Relaxed), shared.rejected.load(Ordering::Relaxed))));
+    if failed {
+        std::process::exit(1);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -40,7 +40,7 @@ core for the CPU-side validation and the stratum thread; keep XMRig at `threads 
 
 ## Notes for operators
 
-* First start of an epoch builds the 94 MiB cache on the CPU (about 8 s) and the DAG on the GPU (about 7 minutes on an
+* First start of an epoch builds the 94 MiB cache on the CPU (about 8 s) and the DAG on the GPU (about 8 minutes on an
   Iris Xe class GPU, about 10 to 30 s on a desktop card). Epoch change (every 7500 donor blocks, about 5.2 days) repeats it:
   expect a gap in hashrate then (pre-building the next epoch's DAG needs 2x memory and is not implemented).
 * SPIR-V per period is cached in `--cache-dir` (default `./cache`).

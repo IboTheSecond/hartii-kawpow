@@ -9,7 +9,7 @@ on Ravencoin). The program (register indices, merge kinds, rotation amounts, mat
 the miner turns each period's program into straight-line GLSL with every constant folded in (the 32 mix registers become
 plain variables), compiles it to SPIR-V with `glslc` (spawned, absolute path, cached on disk) and builds the compute
 pipeline on a **background thread** one to two periods ahead. At the period boundary the mining loop only swaps a pipeline
-handle: measured swap stall 0 ms (compile takes about 1 to 3 s against a 180 s period).
+handle: measured swap stall 0 ms with periods of 8 s or more (compile takes about 1 to 3 s against a real period of about 180 s; one 0.9 s stall was seen only when periods were forced to 5 s in a stress test).
 
 ## Status (honest)
 
@@ -20,7 +20,7 @@ handle: measured swap stall 0 ms (compile takes about 1 to 3 s against a 180 s p
 | GPU search kernel, per-period generated | **verified** vs CPU for periods 4001, 4002 (synthetic) and on the real cache: exact candidate set and mix hashes, 32-bit nonce carry, result cap |
 | Every nonce the GPU reports | re-computed on the CPU (light mode) before it is reported; mismatches are counted (`gpu_invalid`) and never submitted |
 | Stratum client + `mine` | **verified end to end** against the real `hartii-miner-oss` KawPoW server code with a real `quai_getBlockTemplate` answer: 88 shares found, 88 accepted, 0 rejected |
-| Full current-epoch DAG (5.86 GiB) on this machine's Iris Xe | **not run** (only about 4 GiB of RAM was free on the 16 GiB test machine; the DAG is shared system memory). The size check, 12-chunk layout and generator are exercised by tests; extrapolated DAG build time about 7 minutes |
+| Full current-epoch DAG (5.86 GiB) on this machine's Iris Xe | **not run** (only about 4 GiB of RAM was free on the 16 GiB test machine; the DAG is shared system memory). The size check, 12-chunk layout and generator are exercised by tests; extrapolated DAG build time about 8 minutes |
 | Real Quai mainnet workshare found and accepted | **not done, and not possible on this GPU** (see "Reality check") |
 | Workgroup-size tuning, LDS/subgroup optimisation | **not done** (default local size 128; `--local` is exposed) |
 
@@ -51,7 +51,7 @@ target\release\hartii-kawpow.exe info
 target\release\hartii-kawpow.exe selftest          # GPU vs CPU on a tiny synthetic epoch, about 10 s
 target\release\hartii-kawpow.exe bench --dag-mb 256 --duration 20 --bits 24
 target\release\hartii-kawpow.exe mine --pool 127.0.0.1:3335 --user <quai address>.gpu1 --dry-run
-cargo test --release --offline                      # 8 tests, about 45 s, includes the GPU test (skips without Vulkan)
+cargo test --release --offline                      # 7 tests, about 45 s, includes the GPU test (skips without Vulkan)
 ```
 
 `glslc` is found via `--glslc`, `HARTII_GLSLC`, `VULKAN_SDK`, then `C:/VulkanSDK/*/Bin`. The Vulkan loader `vulkan-1.dll`
