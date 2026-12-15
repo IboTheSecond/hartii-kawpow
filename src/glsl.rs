@@ -44,6 +44,8 @@ impl Layout {
 pub struct SearchParams {
     pub local_size: u32,
     pub layout: Layout,
+    /// When true, uses GL_KHR_shader_subgroup_shuffle to broadcast m0 in 1 register cycle with ZERO barriers inside the 64x hot loop.
+    pub subgroup_shuffle: bool,
 }
 impl SearchParams {
     pub fn hashes_per_group(&self) -> u32 {
@@ -175,13 +177,21 @@ pub fn search_shader(p: &Program, sp: &SearchParams) -> String {
     let ds = (sp.layout.dataset_bytes / 256) as u32;
     let modulus = 64u32.wrapping_mul(ds) / 64; // go-quai: 64*datasetSize/(lanes*dagLoads) in uint32
     let mut s = String::with_capacity(64 * 1024);
-    let _ = writeln!(s, "#version 450\n// KawPoW search kernel, period {} (generated)\nlayout(local_size_x = {}) in;", p.period, sp.local_size);
+    let _ = writeln!(s, "#version 450\n// KawPoW search kernel, period {} (generated, subgroup_shuffle={})", p.period, sp.subgroup_shuffle);
+    if sp.subgroup_shuffle {
+        s.push_str("#extension GL_KHR_shader_subgroup_shuffle : require\n");
+    }
+    let _ = writeln!(s, "layout(local_size_x = {}) in;", sp.local_size);
     s.push_str("layout(std430, set=0, binding=0) buffer Out { uint count; uint data[]; } outb;\n");
     for i in 0..nch {
         let _ = writeln!(s, "layout(std430, set=0, binding={}) readonly buffer D{i} {{ uvec4 d[]; }} dag{i};", i + 1, i = i);
     }
     s.push_str("layout(push_constant) uniform PC { uint hh[8]; uint nonce_lo; uint nonce_hi; uint t0; uint t1; } pc;\n");
-    let _ = writeln!(s, "shared uint sh_cdag[{}];\nshared uint sh_m0[2][{}];\nshared uint sh_lr[{}];", CDAG_WORDS, hpg, sp.local_size);
+    if sp.subgroup_shuffle {
+        let _ = writeln!(s, "shared uint sh_cdag[{}];\nshared uint sh_lr[{}];", CDAG_WORDS, sp.local_size);
+    } else {
+        let _ = writeln!(s, "shared uint sh_cdag[{}];\nshared uint sh_m0[2][{}];\nshared uint sh_lr[{}];", CDAG_WORDS, hpg, sp.local_size);
+    }
     let _ = writeln!(s, "const uint ROWS_MOD = {}u;\nconst uint MAXR = {}u;", modulus, MAX_RESULTS);
     s.push_str(&FastMod::new(modulus).emit_glsl("fast_mod_rows"));
     s.push_str(
@@ -219,8 +229,12 @@ uint bswap(uint x) { return ((x & 0xffu) << 24) | ((x & 0xff00u) << 8) | ((x >> 
         let _ = writeln!(s, "  uint m{i} = kiss99(z, w, jsr, jcong);", i = i);
     }
     s.push_str("  memoryBarrierShared(); barrier();\n  for (uint loop = 0u; loop < 64u; loop++) {\n");
-    s.push_str("    if (lane == (loop & 15u)) sh_m0[loop & 1u][hid] = m0;\n    memoryBarrierShared(); barrier();\n");
-    s.push_str("    uint g = fast_mod_rows(sh_m0[loop & 1u][hid]);\n    uvec4 dg = fetch(g, (lane ^ loop) & 15u);\n");
+    if sp.subgroup_shuffle {
+        s.push_str("    uint m0_b = subgroupShuffle(m0, (gl_SubgroupInvocationID & ~15u) | (loop & 15u));\n    uint g = fast_mod_rows(m0_b);\n    uvec4 dg = fetch(g, (lane ^ loop) & 15u);\n");
+    } else {
+        s.push_str("    if (lane == (loop & 15u)) sh_m0[loop & 1u][hid] = m0;\n    memoryBarrierShared(); barrier();\n");
+        s.push_str("    uint g = fast_mod_rows(sh_m0[loop & 1u][hid]);\n    uvec4 dg = fetch(g, (lane ^ loop) & 15u);\n");
+    }
     s.push_str(&program_body(p));
     s.push_str("  }\n  uint lr = 0x811c9dc5u;\n");
     for i in 0..32 {

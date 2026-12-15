@@ -37,7 +37,7 @@ impl KernelFactory {
     pub fn build(&self, period: u64) -> Result<Kernel, String> {
         let t = Instant::now();
         let prog = Program::generate(period);
-        let src = glsl::search_shader(&prog, &SearchParams { local_size: self.local, layout: self.layout });
+        let src = glsl::search_shader(&prog, &SearchParams { local_size: self.local, layout: self.layout, subgroup_shuffle: self.vk.info.subgroup_shuffle });
         let key = format!("search-p{}-l{}-d{}-c{}", period, self.local, self.layout.dataset_bytes, self.layout.chunk_shift);
         let (spv, cached) = compile::compile(&self.glslc, &src, &key, &self.cache_dir, self.opt)?;
         let module = self.vk.shader_module(&spv)?;

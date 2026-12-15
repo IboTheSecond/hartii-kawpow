@@ -141,7 +141,7 @@ fn open_vk(a: &Args) -> Arc<Vk> {
 fn cmd_info(a: &Args) {
     let vk = open_vk(a);
     let i = &vk.info;
-    println!("device: {} (vendor {:#x}, type {}, Vulkan {}.{})", i.name, i.vendor_id, i.device_type, i.api_version >> 22, (i.api_version >> 12) & 0x3ff);
+    println!("device: {} (vendor {:#x}, type {}, Vulkan {}.{}, subgroup {} shuffle={})", i.name, i.vendor_id, i.device_type, i.api_version >> 22, (i.api_version >> 12) & 0x3ff, i.subgroup_size, i.subgroup_shuffle);
     println!("maxStorageBufferRange {} B, maxMemoryAllocationSize {} B, shared memory {} B, max work-group {} invocations, push constants {} B", i.max_storage_buffer_range, i.max_alloc_size, i.max_compute_shared, i.max_wg_invocations, i.max_push_constants);
     for (n, h) in i.heaps.iter().enumerate() {
         println!("memory heap {}: {} MiB{}", n, h.size >> 20, if h.flags & 1 != 0 { " (device local)" } else { "" });
@@ -249,28 +249,41 @@ fn cmd_mine(a: &Args) {
     // bounded FIFO ring of recent job header hashes so job #65 never wipes the active job
     let headers: Arc<Mutex<stratum::JobHeaders>> = Arc::new(Mutex::new(stratum::JobHeaders::default()));
 
+    let pools: Vec<String> = pool.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
     let http_state = Arc::new(Mutex::new(hartii_kawpow::status::HttpState {
         version: env!("CARGO_PKG_VERSION"),
-        pool: pool.clone(),
+        pool: pools[0].clone(),
+        accepted: 0,
+        rejected: 0,
+        dups_dropped: 0,
+        subgroup_shuffle: vk.info.subgroup_shuffle,
         status: miner::Status::default(),
     }));
     if let Some(hp) = a.num::<u16>("http-port") {
         if let Err(e) = hartii_kawpow::status::spawn(hp, http_state.clone()) {
             die(&e);
         }
-        pr(&Event::Log(format!("http status API listening on http://127.0.0.1:{}/status", hp)));
+        pr(&Event::Log(format!("http API listening on http://127.0.0.1:{} (/status, /metrics, /health)", hp)));
     }
 
-    let (sh, st, pr2, hd, hs) = (shared.clone(), stop.clone(), pr.clone(), headers.clone(), http_state.clone());
+    let dedup = Arc::new(Mutex::new(stratum::ShareDedup::default()));
+    let (sh, st, pr2, hd, hs, dd) = (shared.clone(), stop.clone(), pr.clone(), headers.clone(), http_state.clone(), dedup.clone());
     let miner_thread = std::thread::spawn(move || {
         let r = miner::run(vk, opts, job_rx, &mut |e| {
             pr2(&e);
             if let Event::Status(s) = &e {
                 if let Ok(mut g) = hs.lock() {
                     g.status = s.clone();
+                    g.accepted = sh.accepted.load(Ordering::Relaxed);
+                    g.rejected = sh.rejected.load(Ordering::Relaxed);
                 }
             }
             if let Event::Share(s) = &e {
+                if !dd.lock().unwrap().check_and_insert(&s.job_id, s.nonce, 4096) {
+                    if let Ok(mut g) = hs.lock() { g.dups_dropped += 1; }
+                    pr2(&Event::Log(format!("duplicate share dropped locally (job {} nonce 0x{:016x})", s.job_id, s.nonce)));
+                    return;
+                }
                 if sh.dry_run {
                     pr2(&Event::Log(format!("dry-run: share for job {} NOT submitted", s.job_id)));
                     return;
@@ -299,17 +312,30 @@ fn cmd_mine(a: &Args) {
         failed
     });
 
-    pr(&Event::Log(format!("hartii-kawpow {} -> {} as {}{}", env!("CARGO_PKG_VERSION"), pool, user, if dry { " [DRY RUN: nothing is ever submitted]" } else { "" })));
+    pr(&Event::Log(format!("hartii-kawpow {} -> {} ({} pool{}) as {}{}", env!("CARGO_PKG_VERSION"), pools[0], pools.len(), if pools.len() == 1 { "" } else { "s" }, user, if dry { " [DRY RUN: nothing is ever submitted]" } else { "" })));
     let mut backoff = 2u64;
+    let mut pool_idx = 0usize;
+    let mut consec_fail = 0u32;
     while !stop.load(Ordering::SeqCst) {
+        let active_pool = &pools[pool_idx];
+        if let Ok(mut g) = http_state.lock() { g.pool = active_pool.clone(); }
         let session_started = std::time::Instant::now();
-        match session(&pool, &user, &pass, &shared, &headers, &job_tx, &pr, &stop) {
-            Ok(()) => {}
-            Err(e) => pr(&Event::Error(format!("pool session: {}", e))),
+        match session(active_pool, &user, &pass, &shared, &headers, &job_tx, &pr, &stop) {
+            Ok(()) => { consec_fail = 0; }
+            Err(e) => {
+                pr(&Event::Error(format!("pool session ({}): {}", active_pool, e)));
+                consec_fail += 1;
+            }
         }
         *shared.writer.lock().unwrap() = None;
         if session_started.elapsed() >= Duration::from_secs(30) {
             backoff = 2;
+            consec_fail = 0;
+        }
+        if pools.len() > 1 && consec_fail >= 2 {
+            pool_idx = (pool_idx + 1) % pools.len();
+            consec_fail = 0;
+            pr(&Event::Log(format!("pool failover -> {}", pools[pool_idx])));
         }
         if stop.load(Ordering::SeqCst) {
             break;

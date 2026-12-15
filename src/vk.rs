@@ -340,12 +340,22 @@ pub struct BufferCopy {
     pub size: u64,
 }
 #[repr(C)]
-pub struct MaintenanceProps3 {
-    pub sType: u32,
-    pub pNext: *mut c_void,
-    pub maxPerSetDescriptors: u32,
-    pub maxMemoryAllocationSize: u64,
+struct MaintenanceProps3 {
+    sType: u32,
+    pNext: *mut c_void,
+    maxPerSetDescriptors: u32,
+    maxMemoryAllocationSize: u64,
 }
+#[repr(C)]
+struct SubgroupProps {
+    sType: u32,
+    pNext: *mut c_void,
+    subgroupSize: u32,
+    supportedStages: u32,
+    supportedOperations: u32,
+    quadOperationsInAllStages: u32,
+}
+const ST_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES: u32 = 1000094000;
 #[repr(C)]
 pub struct PhysProps2 {
     pub sType: u32,
@@ -448,6 +458,8 @@ pub struct DeviceInfo {
     pub mem_types: Vec<MemType>,
     pub heaps: Vec<Heap>,
     pub timestamp_period: f32,
+    pub subgroup_size: u32,
+    pub subgroup_shuffle: bool,
 }
 
 pub struct Buf {
@@ -544,7 +556,8 @@ impl Vk {
             let name = CStr::from_bytes_until_nul(name_bytes).map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
             let lim = 296usize;
             let mut m3 = MaintenanceProps3 { sType: ST_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES, pNext: null_mut(), maxPerSetDescriptors: 0, maxMemoryAllocationSize: 0 };
-            let mut p2 = PhysProps2 { sType: ST_PHYSICAL_DEVICE_PROPERTIES_2, pNext: &mut m3 as *mut _ as *mut c_void, props: [0; 824] };
+            let mut sg = SubgroupProps { sType: ST_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES, pNext: &mut m3 as *mut _ as *mut c_void, subgroupSize: 0, supportedStages: 0, supportedOperations: 0, quadOperationsInAllStages: 0 };
+            let mut p2 = PhysProps2 { sType: ST_PHYSICAL_DEVICE_PROPERTIES_2, pNext: &mut sg as *mut _ as *mut c_void, props: [0; 824] };
             get_props2(phys, &mut p2);
             let mut mp = [0u8; 520];
             get_memprops(phys, mp.as_mut_ptr());
@@ -552,6 +565,11 @@ impl Vk {
             let nheaps = u32_at(&mp, 260) as usize;
             let mem_types = (0..ntypes).map(|i| MemType { flags: u32_at(&mp, 4 + i * 8), heap: u32_at(&mp, 8 + i * 8) }).collect();
             let heaps = (0..nheaps).map(|i| Heap { size: u64_at(&mp, 264 + i * 16), flags: u32_at(&mp, 272 + i * 16) }).collect();
+            // VK_SHADER_STAGE_COMPUTE_BIT = 0x20, VK_SUBGROUP_FEATURE_SHUFFLE_BIT = 0x10.
+            // NVIDIA (0x10de, fixed warp=32) and AMD (0x1002, fixed wave=32/64) guarantee all 16 KawPoW lanes share one subgroup;
+            // Intel (0x8086) can dynamically spill high-register shaders down to SIMD8, so keep shared-mem broadcast on Intel.
+            let vendor_id = u32_at(&props, 8);
+            let subgroup_shuffle = sg.subgroupSize >= 16 && (sg.supportedStages & 0x20) != 0 && (sg.supportedOperations & 0x10) != 0 && vendor_id != 0x8086;
             let info = DeviceInfo {
                 name,
                 vendor_id: u32_at(&props, 8),
@@ -566,6 +584,8 @@ impl Vk {
                 mem_types,
                 heaps,
                 timestamp_period: f32::from_bits(u32_at(&props, lim + 424)),
+                subgroup_size: sg.subgroupSize,
+                subgroup_shuffle,
             };
 
             let mut nq = 0u32;

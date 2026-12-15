@@ -157,6 +157,31 @@ impl JobHeaders {
     }
 }
 
+/// Bounded O(1) FIFO share deduplication ring: prevents ever submitting duplicate (job_id, nonce) pairs to a Quai node.
+#[derive(Default)]
+pub struct ShareDedup {
+    set: std::collections::HashSet<(String, u64)>,
+    order: std::collections::VecDeque<(String, u64)>,
+}
+
+impl ShareDedup {
+    /// Returns `true` if this `(job_id, nonce)` is new and recorded; `false` if duplicate.
+    pub fn check_and_insert(&mut self, job_id: &str, nonce: u64, cap: usize) -> bool {
+        let key = (job_id.to_string(), nonce);
+        if self.set.contains(&key) {
+            return false;
+        }
+        while self.order.len() >= cap.max(16) {
+            if let Some(old) = self.order.pop_front() {
+                self.set.remove(&old);
+            }
+        }
+        self.order.push_back(key.clone());
+        self.set.insert(key);
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,6 +201,12 @@ mod tests {
         assert!(ring.get("j0").is_none());
         assert_eq!(ring.get("j69"), Some([69u8; 32]));
         assert_eq!(ring.get("j68"), Some([68u8; 32]));
+
+        let mut dd = ShareDedup::default();
+        assert!(dd.check_and_insert("j1", 42, 64));
+        assert!(!dd.check_and_insert("j1", 42, 64));
+        assert!(dd.check_and_insert("j1", 43, 64));
+        assert!(dd.check_and_insert("j2", 42, 64));
     }
     #[test]
     fn notify_and_response() {
