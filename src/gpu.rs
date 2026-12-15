@@ -1,0 +1,419 @@
+//! GPU engine: DAG generation, per-period search kernels, double-buffered dispatch.
+use crate::compile;
+use crate::glsl::{self, Layout, SearchParams, MAX_RESULTS, RESULT_WORDS};
+use crate::kawpow::Program;
+use crate::vk::*;
+use std::path::PathBuf;
+use std::ptr::null;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const PC_SIZE: u32 = 48;
+const STORAGE: u32 = 7;
+const COMPUTE: u32 = 0x20;
+
+/// A compiled search pipeline for one period.
+pub struct Kernel {
+    pub period: u64,
+    pub pipeline: Handle,
+    pub module: Handle,
+    pub compile_ms: u128,
+    pub cached_spv: bool,
+}
+
+/// Everything needed to build period kernels. Cheap to clone; usable from a background thread
+/// (vkCreateShaderModule / vkCreateComputePipelines are free-threaded on the device).
+#[derive(Clone)]
+pub struct KernelFactory {
+    pub vk: Arc<Vk>,
+    pub pipe_layout: Handle,
+    pub glslc: PathBuf,
+    pub cache_dir: PathBuf,
+    pub local: u32,
+    pub layout: Layout,
+    pub opt: bool,
+}
+impl KernelFactory {
+    pub fn build(&self, period: u64) -> Result<Kernel, String> {
+        let t = Instant::now();
+        let prog = Program::generate(period);
+        let src = glsl::search_shader(&prog, &SearchParams { local_size: self.local, layout: self.layout });
+        let key = format!("search-p{}-l{}-d{}-c{}", period, self.local, self.layout.dataset_bytes, self.layout.chunk_shift);
+        let (spv, cached) = compile::compile(&self.glslc, &src, &key, &self.cache_dir, self.opt)?;
+        let module = self.vk.shader_module(&spv)?;
+        let pipeline = make_pipeline(&self.vk, module, self.pipe_layout)?;
+        Ok(Kernel { period, pipeline, module, compile_ms: t.elapsed().as_millis(), cached_spv: cached })
+    }
+    pub fn destroy(&self, k: &Kernel) {
+        unsafe {
+            (self.vk.f.DestroyPipeline)(self.vk.device, k.pipeline, null());
+            (self.vk.f.DestroyShaderModule)(self.vk.device, k.module, null());
+        }
+    }
+}
+
+fn make_pipeline(vk: &Vk, module: Handle, layout: Handle) -> Result<Handle, String> {
+    let ci = ComputePipelineCreateInfo {
+        sType: ST_COMPUTE_PIPELINE_CREATE_INFO,
+        pNext: null(),
+        flags: 0,
+        stage: PipelineShaderStageCreateInfo { sType: ST_PIPELINE_SHADER_STAGE_CREATE_INFO, pNext: null(), flags: 0, stage: COMPUTE, module, pName: c"main".as_ptr(), pSpecializationInfo: null() },
+        layout,
+        basePipelineHandle: 0,
+        basePipelineIndex: -1,
+    };
+    let mut p = 0;
+    unsafe { check((vk.f.CreateComputePipelines)(vk.device, 0, 1, &ci, null(), &mut p), "vkCreateComputePipelines")? };
+    Ok(p)
+}
+
+pub struct SearchJob {
+    pub header_words: [u32; 8],
+    /// top 64 bits of the target, big-endian words
+    pub t0: u32,
+    pub t1: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Candidate {
+    pub nonce: u64,
+    pub mix: [u8; 32],
+}
+
+struct Slot {
+    out: Buf,
+    cb: usize,
+    fence: Handle,
+    set: Handle,
+    in_flight: bool,
+    pub tag: u64,
+    pub period: u64,
+    pub nonce_start: u64,
+    pub hashes: u32,
+    pub submitted: Instant,
+}
+
+pub struct Engine {
+    pub vk: Arc<Vk>,
+    pub layout: Layout,
+    pub local: u32,
+    pub glslc: PathBuf,
+    pub cache_dir: PathBuf,
+    pub opt: bool,
+    set_layout: Handle,
+    pub pipe_layout: Handle,
+    pool: Handle,
+    gen_set: Handle,
+    pub chunks: Vec<Buf>,
+    cache_buf: Option<Buf>,
+    cmd_pool: Handle,
+    cb_one: usize,
+    fence_one: Handle,
+    slots: [Slot; 2],
+}
+
+impl Engine {
+    pub fn new(vk: Arc<Vk>, layout: Layout, local: u32, glslc: PathBuf, cache_dir: PathBuf, opt: bool) -> Result<Engine, String> {
+        if local % 16 != 0 || local > vk.info.max_wg_invocations {
+            return Err(format!("local size {} must be a multiple of 16 and <= {}", local, vk.info.max_wg_invocations));
+        }
+        if layout.chunk_bytes() > vk.info.max_storage_buffer_range as u64 {
+            return Err(format!("chunk {} B exceeds maxStorageBufferRange {}", layout.chunk_bytes(), vk.info.max_storage_buffer_range));
+        }
+        if vk.info.max_compute_shared < 16384 + 8 * (local / 16) + 4 * local {
+            return Err("not enough compute shared memory".into());
+        }
+        let nch = layout.chunks();
+        unsafe {
+            let binds: Vec<DescriptorSetLayoutBinding> = (0..=nch)
+                .map(|b| DescriptorSetLayoutBinding { binding: b, descriptorType: STORAGE, descriptorCount: 1, stageFlags: COMPUTE, pImmutableSamplers: null() })
+                .collect();
+            let dsl = DescriptorSetLayoutCreateInfo { sType: ST_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, pNext: null(), flags: 0, bindingCount: binds.len() as u32, pBindings: binds.as_ptr() };
+            let mut set_layout = 0;
+            check((vk.f.CreateDescriptorSetLayout)(vk.device, &dsl, null(), &mut set_layout), "vkCreateDescriptorSetLayout")?;
+            let pcr = PushConstantRange { stageFlags: COMPUTE, offset: 0, size: PC_SIZE };
+            let plci = PipelineLayoutCreateInfo { sType: ST_PIPELINE_LAYOUT_CREATE_INFO, pNext: null(), flags: 0, setLayoutCount: 1, pSetLayouts: &set_layout, pushConstantRangeCount: 1, pPushConstantRanges: &pcr };
+            let mut pipe_layout = 0;
+            check((vk.f.CreatePipelineLayout)(vk.device, &plci, null(), &mut pipe_layout), "vkCreatePipelineLayout")?;
+            let ps = DescriptorPoolSize { ty: STORAGE, descriptorCount: 3 * (nch + 1) };
+            let dpci = DescriptorPoolCreateInfo { sType: ST_DESCRIPTOR_POOL_CREATE_INFO, pNext: null(), flags: 0, maxSets: 3, poolSizeCount: 1, pPoolSizes: &ps };
+            let mut pool = 0;
+            check((vk.f.CreateDescriptorPool)(vk.device, &dpci, null(), &mut pool), "vkCreateDescriptorPool")?;
+            let layouts = [set_layout; 3];
+            let dsai = DescriptorSetAllocateInfo { sType: ST_DESCRIPTOR_SET_ALLOCATE_INFO, pNext: null(), descriptorPool: pool, descriptorSetCount: 3, pSetLayouts: layouts.as_ptr() };
+            let mut sets = [0u64; 3];
+            check((vk.f.AllocateDescriptorSets)(vk.device, &dsai, sets.as_mut_ptr()), "vkAllocateDescriptorSets")?;
+            let cpci = CommandPoolCreateInfo { sType: ST_COMMAND_POOL_CREATE_INFO, pNext: null(), flags: 2, queueFamilyIndex: vk.qfam };
+            let mut cmd_pool = 0;
+            check((vk.f.CreateCommandPool)(vk.device, &cpci, null(), &mut cmd_pool), "vkCreateCommandPool")?;
+            let cbai = CommandBufferAllocateInfo { sType: ST_COMMAND_BUFFER_ALLOCATE_INFO, pNext: null(), commandPool: cmd_pool, level: 0, commandBufferCount: 1 };
+            let mut cbs = [0usize; 3];
+            for c in cbs.iter_mut() {
+                check((vk.f.AllocateCommandBuffers)(vk.device, &cbai, c), "vkAllocateCommandBuffers")?;
+            }
+            let fci = FenceCreateInfo { sType: ST_FENCE_CREATE_INFO, pNext: null(), flags: 0 };
+            let mut fences = [0u64; 3];
+            for f in fences.iter_mut() {
+                check((vk.f.CreateFence)(vk.device, &fci, null(), f), "vkCreateFence")?;
+            }
+            let out_size = (4 + MAX_RESULTS * RESULT_WORDS * 4) as u64 + 64;
+            let mk_slot = |i: usize| -> Result<Slot, String> {
+                let out = vk.buffer(out_size, BUF_STORAGE, MEM_HOST_VISIBLE | MEM_HOST_COHERENT, true)?;
+                std::ptr::write_bytes(out.ptr, 0, out_size as usize);
+                let bi = DescriptorBufferInfo { buffer: out.buf, offset: 0, range: out_size };
+                let w = WriteDescriptorSet { sType: ST_WRITE_DESCRIPTOR_SET, pNext: null(), dstSet: sets[i + 1], dstBinding: 0, dstArrayElement: 0, descriptorCount: 1, descriptorType: STORAGE, pImageInfo: null(), pBufferInfo: &bi, pTexelBufferView: null() };
+                (vk.f.UpdateDescriptorSets)(vk.device, 1, &w, 0, null());
+                Ok(Slot { out, cb: cbs[i + 1], fence: fences[i + 1], set: sets[i + 1], in_flight: false, tag: 0, period: 0, nonce_start: 0, hashes: 0, submitted: Instant::now() })
+            };
+            let s0 = mk_slot(0)?;
+            let s1 = mk_slot(1)?;
+            Ok(Engine { vk, layout, local, glslc, cache_dir, opt, set_layout, pipe_layout, pool, gen_set: sets[0], chunks: vec![], cache_buf: None, cmd_pool, cb_one: cbs[0], fence_one: fences[0], slots: [s0, s1] })
+        }
+    }
+
+    pub fn factory(&self) -> KernelFactory {
+        KernelFactory { vk: self.vk.clone(), pipe_layout: self.pipe_layout, glslc: self.glslc.clone(), cache_dir: self.cache_dir.clone(), local: self.local, layout: self.layout, opt: self.opt }
+    }
+
+    fn write_bindings(&self, set: Handle, first: u32, bufs: &[&Buf]) {
+        let infos: Vec<DescriptorBufferInfo> = bufs.iter().map(|b| DescriptorBufferInfo { buffer: b.buf, offset: 0, range: b.size }).collect();
+        let ws: Vec<WriteDescriptorSet> = infos
+            .iter()
+            .enumerate()
+            .map(|(i, bi)| WriteDescriptorSet { sType: ST_WRITE_DESCRIPTOR_SET, pNext: null(), dstSet: set, dstBinding: first + i as u32, dstArrayElement: 0, descriptorCount: 1, descriptorType: STORAGE, pImageInfo: null(), pBufferInfo: bi, pTexelBufferView: null() })
+            .collect();
+        unsafe { (self.vk.f.UpdateDescriptorSets)(self.vk.device, ws.len() as u32, ws.as_ptr(), 0, null()) };
+    }
+
+    fn one_shot<F: FnOnce(usize)>(&self, f: F) -> Result<(), String> {
+        unsafe {
+            let vk = &self.vk;
+            check((vk.f.ResetCommandBuffer)(self.cb_one, 0), "vkResetCommandBuffer")?;
+            let bi = CommandBufferBeginInfo { sType: ST_COMMAND_BUFFER_BEGIN_INFO, pNext: null(), flags: 1, pInheritanceInfo: null() };
+            check((vk.f.BeginCommandBuffer)(self.cb_one, &bi), "vkBeginCommandBuffer")?;
+            f(self.cb_one);
+            check((vk.f.EndCommandBuffer)(self.cb_one), "vkEndCommandBuffer")?;
+            let si = SubmitInfo { sType: ST_SUBMIT_INFO, pNext: null(), waitSemaphoreCount: 0, pWaitSemaphores: null(), pWaitDstStageMask: null(), commandBufferCount: 1, pCommandBuffers: &self.cb_one, signalSemaphoreCount: 0, pSignalSemaphores: null() };
+            check((vk.f.ResetFences)(vk.device, 1, &self.fence_one), "vkResetFences")?;
+            check((vk.f.QueueSubmit)(vk.queue, 1, &si, self.fence_one), "vkQueueSubmit")?;
+            let r = (vk.f.WaitForFences)(vk.device, 1, &self.fence_one, 1, u64::MAX);
+            check(r, "vkWaitForFences")
+        }
+    }
+
+    /// Upload bytes into a device buffer through a host-visible staging buffer (works for discrete and integrated GPUs).
+    pub fn upload(&self, dst: &Buf, data: &[u8]) -> Result<(), String> {
+        let stage_sz = (32u64 << 20).min(data.len() as u64).max(256);
+        let stage = self.vk.buffer(stage_sz, BUF_TRANSFER_SRC, MEM_HOST_VISIBLE | MEM_HOST_COHERENT, true)?;
+        let mut off = 0usize;
+        while off < data.len() {
+            let n = (data.len() - off).min(stage_sz as usize);
+            unsafe { std::ptr::copy_nonoverlapping(data[off..].as_ptr(), stage.ptr, n) };
+            let copy = BufferCopy { srcOffset: 0, dstOffset: off as u64, size: n as u64 };
+            self.one_shot(|cb| unsafe { (self.vk.f.CmdCopyBuffer)(cb, stage.buf, dst.buf, 1, &copy) })?;
+            off += n;
+        }
+        self.vk.free_buffer(&stage);
+        Ok(())
+    }
+
+    pub fn download(&self, src: &Buf, offset: u64, len: u64) -> Result<Vec<u8>, String> {
+        let stage = self.vk.buffer(len.max(256), BUF_TRANSFER_DST, MEM_HOST_VISIBLE | MEM_HOST_COHERENT, true)?;
+        let copy = BufferCopy { srcOffset: offset, dstOffset: 0, size: len };
+        self.one_shot(|cb| unsafe {
+            let mb = MemoryBarrier { sType: ST_MEMORY_BARRIER, pNext: null(), srcAccessMask: ACCESS_SHADER_WRITE, dstAccessMask: ACCESS_TRANSFER_READ };
+            (self.vk.f.CmdPipelineBarrier)(cb, STAGE_COMPUTE, STAGE_TRANSFER, 0, 1, &mb, 0, null(), 0, null());
+            (self.vk.f.CmdCopyBuffer)(cb, src.buf, stage.buf, 1, &copy);
+        })?;
+        let mut v = vec![0u8; len as usize];
+        unsafe { std::ptr::copy_nonoverlapping(stage.ptr, v.as_mut_ptr(), len as usize) };
+        self.vk.free_buffer(&stage);
+        Ok(v)
+    }
+
+    pub fn free_dag(&mut self) {
+        self.vk.wait_idle();
+        for c in self.chunks.drain(..) {
+            self.vk.free_buffer(&c);
+        }
+        if let Some(c) = self.cache_buf.take() {
+            self.vk.free_buffer(&c);
+        }
+    }
+
+    /// Allocate the DAG chunks and fill `limit_items` (or all) 64-byte items from the cache on the GPU.
+    pub fn build_dag(&mut self, cache: &[u32], limit_items: Option<u64>, log: &mut dyn FnMut(String)) -> Result<Duration, String> {
+        let t0 = Instant::now();
+        self.free_dag();
+        let nch = self.layout.chunks();
+        let cache_bytes: &[u8] = unsafe { std::slice::from_raw_parts(cache.as_ptr() as *const u8, cache.len() * 4) };
+        let cb = self.vk.buffer(cache_bytes.len() as u64, BUF_STORAGE | BUF_TRANSFER_DST, MEM_DEVICE_LOCAL, false)?;
+        self.upload(&cb, cache_bytes)?;
+        for i in 0..nch {
+            let sz = self.layout.chunk_size(i);
+            let b = self.vk.buffer_ex(sz, BUF_STORAGE | BUF_TRANSFER_SRC, MEM_DEVICE_LOCAL, MEM_HOST_VISIBLE, false).map_err(|e| format!("DAG chunk {}/{} ({} MiB): {}", i + 1, nch, sz >> 20, e))?;
+            self.chunks.push(b);
+        }
+        // descriptors: gen set (cache + chunks) and both slot sets (chunks)
+        self.write_bindings(self.gen_set, 0, &[&cb]);
+        let refs: Vec<&Buf> = self.chunks.iter().collect();
+        self.write_bindings(self.gen_set, 1, &refs);
+        for s in &self.slots {
+            self.write_bindings(s.set, 1, &refs);
+        }
+        self.cache_buf = Some(cb);
+        let rows = (cache.len() / 16) as u32;
+        let src = glsl::dag_shader(rows, &self.layout, 64);
+        let key = format!("dag-r{}-d{}-c{}", rows, self.layout.dataset_bytes, self.layout.chunk_shift);
+        let (spv, _) = compile::compile(&self.glslc, &src, &key, &self.cache_dir, self.opt)?;
+        let module = self.vk.shader_module(&spv)?;
+        let pipe = make_pipeline(&self.vk, module, self.pipe_layout)?;
+        let total = limit_items.unwrap_or(self.layout.dataset_bytes / 64).min(self.layout.dataset_bytes / 64);
+        let mut first = 0u64;
+        let mut count = 1u64 << 14;
+        let mut last_log = Instant::now();
+        let t_gen = Instant::now();
+        while first < total {
+            let n = count.min(total - first);
+            let groups = ((n + 63) / 64) as u32;
+            let pc = [first as u32, n as u32];
+            let t = Instant::now();
+            self.one_shot(|cb| unsafe {
+                (self.vk.f.CmdBindPipeline)(cb, 1, pipe);
+                (self.vk.f.CmdBindDescriptorSets)(cb, 1, self.pipe_layout, 0, 1, &self.gen_set, 0, null());
+                (self.vk.f.CmdPushConstants)(cb, self.pipe_layout, COMPUTE, 0, 8, pc.as_ptr() as *const _);
+                (self.vk.f.CmdDispatch)(cb, groups, 1, 1);
+            })?;
+            let dt = t.elapsed();
+            first += n;
+            // keep every submission well under the Windows 2 s GPU watchdog
+            if dt < Duration::from_millis(60) {
+                count = (count * 2).min(1 << 22);
+            } else if dt > Duration::from_millis(250) {
+                count = (count / 2).max(1 << 10);
+            }
+            if last_log.elapsed() > Duration::from_secs(10) {
+                let done = first as f64 / total as f64;
+                let el = t_gen.elapsed().as_secs_f64();
+                log(format!("DAG {:.1}% ({:.0} s elapsed, eta {:.0} s, batch {} items)", done * 100.0, el, el / done - el, count));
+                last_log = Instant::now();
+            }
+        }
+        unsafe {
+            (self.vk.f.DestroyPipeline)(self.vk.device, pipe, null());
+            (self.vk.f.DestroyShaderModule)(self.vk.device, module, null());
+        }
+        Ok(t0.elapsed())
+    }
+
+    /// Read items [first, first+n) back from the GPU DAG.
+    pub fn read_items(&self, first: u64, n: u64) -> Result<Vec<u32>, String> {
+        let mut out = Vec::with_capacity(n as usize * 16);
+        let per_chunk = self.layout.chunk_bytes() / 64;
+        let mut i = first;
+        while i < first + n {
+            let ch = (i / per_chunk) as usize;
+            let local = i % per_chunk;
+            let take = (first + n - i).min(per_chunk - local);
+            let bytes = self.download(&self.chunks[ch], local * 64, take * 64)?;
+            out.extend(bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())));
+            i += take;
+        }
+        Ok(out)
+    }
+
+    // ---------------- search ----------------
+
+    pub fn slot_in_flight(&self, s: usize) -> bool {
+        self.slots[s].in_flight
+    }
+    pub fn slot_period(&self, s: usize) -> u64 {
+        self.slots[s].period
+    }
+    pub fn slot_tag(&self, s: usize) -> u64 {
+        self.slots[s].tag
+    }
+    pub fn slot_meta(&self, s: usize) -> (u64, u32, Instant) {
+        (self.slots[s].nonce_start, self.slots[s].hashes, self.slots[s].submitted)
+    }
+
+    pub fn submit(&mut self, s: usize, k: &Kernel, job: &SearchJob, nonce_start: u64, hashes: u32, tag: u64) -> Result<(), String> {
+        let hpg = self.local / 16;
+        if hashes % hpg != 0 || hashes == 0 {
+            return Err("hashes must be a positive multiple of hashes-per-group".into());
+        }
+        let vk = self.vk.clone();
+        let layout = self.pipe_layout;
+        let slot = &mut self.slots[s];
+        if slot.in_flight {
+            return Err("slot busy".into());
+        }
+        unsafe {
+            std::ptr::write_volatile(slot.out.ptr as *mut u32, 0);
+            let mut pc = [0u32; 12];
+            pc[..8].copy_from_slice(&job.header_words);
+            pc[8] = nonce_start as u32;
+            pc[9] = (nonce_start >> 32) as u32;
+            pc[10] = job.t0;
+            pc[11] = job.t1;
+            check((vk.f.ResetCommandBuffer)(slot.cb, 0), "vkResetCommandBuffer")?;
+            let bi = CommandBufferBeginInfo { sType: ST_COMMAND_BUFFER_BEGIN_INFO, pNext: null(), flags: 1, pInheritanceInfo: null() };
+            check((vk.f.BeginCommandBuffer)(slot.cb, &bi), "vkBeginCommandBuffer")?;
+            (vk.f.CmdBindPipeline)(slot.cb, 1, k.pipeline);
+            (vk.f.CmdBindDescriptorSets)(slot.cb, 1, layout, 0, 1, &slot.set, 0, null());
+            (vk.f.CmdPushConstants)(slot.cb, layout, COMPUTE, 0, PC_SIZE, pc.as_ptr() as *const _);
+            (vk.f.CmdDispatch)(slot.cb, hashes / hpg, 1, 1);
+            let mb = MemoryBarrier { sType: ST_MEMORY_BARRIER, pNext: null(), srcAccessMask: ACCESS_SHADER_WRITE, dstAccessMask: ACCESS_HOST_READ };
+            (vk.f.CmdPipelineBarrier)(slot.cb, STAGE_COMPUTE, STAGE_HOST, 0, 1, &mb, 0, null(), 0, null());
+            check((vk.f.EndCommandBuffer)(slot.cb), "vkEndCommandBuffer")?;
+            let si = SubmitInfo { sType: ST_SUBMIT_INFO, pNext: null(), waitSemaphoreCount: 0, pWaitSemaphores: null(), pWaitDstStageMask: null(), commandBufferCount: 1, pCommandBuffers: &slot.cb, signalSemaphoreCount: 0, pSignalSemaphores: null() };
+            check((vk.f.ResetFences)(vk.device, 1, &slot.fence), "vkResetFences")?;
+            check((vk.f.QueueSubmit)(vk.queue, 1, &si, slot.fence), "vkQueueSubmit")?;
+        }
+        slot.in_flight = true;
+        slot.tag = tag;
+        slot.period = k.period;
+        slot.nonce_start = nonce_start;
+        slot.hashes = hashes;
+        slot.submitted = Instant::now();
+        Ok(())
+    }
+
+    /// Block until slot `s` finishes; returns raw candidates (GPU claims, not yet CPU-validated) and the number dropped by the result cap.
+    pub fn collect(&mut self, s: usize) -> Result<(Vec<Candidate>, u32), String> {
+        let vk = self.vk.clone();
+        let slot = &mut self.slots[s];
+        if !slot.in_flight {
+            return Ok((vec![], 0));
+        }
+        let r = unsafe { (vk.f.WaitForFences)(vk.device, 1, &slot.fence, 1, u64::MAX) };
+        check(r, "vkWaitForFences")?;
+        slot.in_flight = false;
+        let mut v = vec![];
+        let count = unsafe { std::ptr::read_volatile(slot.out.ptr as *const u32) };
+        let n = count.min(MAX_RESULTS);
+        for i in 0..n as usize {
+            let w: Vec<u32> = (0..RESULT_WORDS as usize).map(|j| unsafe { std::ptr::read_volatile((slot.out.ptr as *const u32).add(1 + i * RESULT_WORDS as usize + j)) }).collect();
+            let nonce = w[0] as u64 | ((w[1] as u64) << 32);
+            let mut mix = [0u8; 32];
+            for j in 0..8 {
+                mix[j * 4..j * 4 + 4].copy_from_slice(&w[2 + j].to_le_bytes());
+            }
+            v.push(Candidate { nonce, mix });
+        }
+        Ok((v, count.saturating_sub(MAX_RESULTS)))
+    }
+
+    pub fn destroy_kernel(&self, k: &Kernel) {
+        self.factory().destroy(k)
+    }
+}
+
+/// Header hash bytes (display order, as the stratum notify carries them) -> the 8 little-endian words the kernel takes.
+pub fn header_words(h: &[u8; 32]) -> [u32; 8] {
+    core::array::from_fn(|i| u32::from_le_bytes(h[i * 4..i * 4 + 4].try_into().unwrap()))
+}
+/// Top 64 bits of a big-endian 256-bit target as two words.
+pub fn target_words(t: &[u8; 32]) -> (u32, u32) {
+    (u32::from_be_bytes(t[0..4].try_into().unwrap()), u32::from_be_bytes(t[4..8].try_into().unwrap()))
+}

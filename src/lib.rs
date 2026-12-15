@@ -2,3 +2,7 @@
 pub mod ethash;
 pub mod kawpow;
 pub mod keccak;
+pub mod vk;
+pub mod compile;
+pub mod glsl;
+pub mod gpu;
