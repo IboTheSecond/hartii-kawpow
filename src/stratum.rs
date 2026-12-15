@@ -1,0 +1,125 @@
+//! Standard KawPoW stratum (the dialect of go-quai's stratum server and hartii-miner :3335, also kawpowminer/T-Rex pools):
+//!   -> mining.subscribe, mining.authorize [user, pass]
+//!   <- result [null, "<extranonce hex>"], mining.set_target [target64hex], mining.notify [job, header_hash, seed_hash, target, clean, height, bits]
+//!   -> mining.submit [worker, job, "0x<nonce16>", "0x<header_hash>", "0x<mix>"]
+use crate::json::{self, escape, Json};
+use crate::kawpow::{hex_to_32, to_hex};
+use crate::miner::Job;
+
+#[derive(Debug, PartialEq)]
+pub enum Msg {
+    Notify { job_id: String, header_hash: [u8; 32], seed_hash: Option<[u8; 32]>, target: Option<[u8; 32]>, clean: bool, height: u64 },
+    SetTarget([u8; 32]),
+    SetExtranonce(String),
+    Response { id: u64, ok: bool, error: Option<String>, result: Json },
+    Other(String),
+}
+
+fn num_or_str(j: &Json) -> Option<u64> {
+    match j {
+        Json::Num(n) => Some(*n as u64),
+        Json::Str(s) => {
+            if let Some(h) = s.strip_prefix("0x") {
+                u64::from_str_radix(h, 16).ok()
+            } else {
+                s.parse().ok()
+            }
+        }
+        _ => None,
+    }
+}
+
+pub fn parse_line(line: &str) -> Result<Msg, String> {
+    let j = json::parse(line)?;
+    if let Some(m) = j.get("method").and_then(|m| m.as_str()) {
+        let p = j.get("params").and_then(|p| p.as_arr()).cloned().unwrap_or_default();
+        return Ok(match m {
+            "mining.notify" => {
+                let s = |i: usize| p.get(i).and_then(|x| x.as_str()).map(|x| x.to_string());
+                Msg::Notify {
+                    job_id: s(0).ok_or("notify: job id")?,
+                    header_hash: hex_to_32(&s(1).ok_or("notify: header hash")?).ok_or("notify: header hash hex")?,
+                    seed_hash: s(2).and_then(|h| hex_to_32(&h)),
+                    target: s(3).and_then(|h| hex_to_32(&h)),
+                    clean: p.get(4).and_then(|x| x.as_bool()).unwrap_or(true),
+                    height: p.get(5).and_then(num_or_str).ok_or("notify: height")?,
+                }
+            }
+            "mining.set_target" => Msg::SetTarget(hex_to_32(p.get(0).and_then(|x| x.as_str()).ok_or("set_target")?).ok_or("set_target hex")?),
+            "mining.set_extranonce" => Msg::SetExtranonce(p.get(0).and_then(|x| x.as_str()).unwrap_or("").to_string()),
+            other => Msg::Other(other.to_string()),
+        });
+    }
+    let id = j.get("id").and_then(|i| i.as_f64()).ok_or("response without id")? as u64;
+    let result = j.get("result").cloned().unwrap_or(Json::Null);
+    let err = match j.get("error") {
+        Some(Json::Null) | None => None,
+        Some(Json::Arr(a)) => Some(a.iter().map(|x| match x { Json::Str(s) => s.clone(), Json::Num(n) => n.to_string(), _ => String::new() }).collect::<Vec<_>>().join(" ")),
+        Some(Json::Str(s)) => Some(s.clone()),
+        Some(o) => Some(format!("{:?}", o)),
+    };
+    let ok = err.is_none() && !matches!(result, Json::Bool(false));
+    Ok(Msg::Response { id, ok, error: err, result })
+}
+
+pub fn subscribe_req(id: u64) -> String {
+    format!("{{\"id\":{},\"method\":\"mining.subscribe\",\"params\":[\"hartii-kawpow/{}\",\"\"]}}\n", id, env!("CARGO_PKG_VERSION"))
+}
+pub fn authorize_req(id: u64, user: &str, pass: &str) -> String {
+    format!("{{\"id\":{},\"method\":\"mining.authorize\",\"params\":[{},{}]}}\n", id, escape(user), escape(pass))
+}
+pub fn submit_req(id: u64, user: &str, job_id: &str, nonce: u64, header_hash: &[u8; 32], mix: &[u8; 32]) -> String {
+    format!(
+        "{{\"id\":{},\"method\":\"mining.submit\",\"params\":[{},{},\"0x{:016x}\",\"0x{}\",\"0x{}\"]}}\n",
+        id,
+        escape(user),
+        escape(job_id),
+        nonce,
+        to_hex(header_hash),
+        to_hex(mix)
+    )
+}
+
+/// Extranonce hex ("" or 1-4 bytes) -> (value, bits)
+pub fn parse_extranonce(h: &str) -> (u64, u32) {
+    let h = h.trim_start_matches("0x");
+    if h.is_empty() || h.len() > 8 || h.len() % 2 != 0 {
+        return (0, 0);
+    }
+    (u64::from_str_radix(h, 16).unwrap_or(0), h.len() as u32 * 4)
+}
+
+pub fn make_job(job_id: String, header_hash: [u8; 32], target: [u8; 32], height: u64, clean: bool, en: (u64, u32)) -> Job {
+    Job { id: job_id, header_hash, target, height, clean, en_value: en.0, en_bits: en.1 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn notify_and_response() {
+        let h = "ab".repeat(32);
+        let t = format!("{}{}", "00000001", "f".repeat(56));
+        let m = parse_line(&format!("{{\"id\":null,\"method\":\"mining.notify\",\"params\":[\"j1\",\"{}\",\"{}\",\"{}\",true,4669902,\"1b0aae4a\"]}}", h, h, t)).unwrap();
+        match m {
+            Msg::Notify { job_id, height, clean, target, .. } => {
+                assert_eq!(job_id, "j1");
+                assert_eq!(height, 4669902);
+                assert!(clean);
+                assert_eq!(target.unwrap()[3], 1);
+            }
+            _ => panic!(),
+        }
+        match parse_line("{\"id\":5,\"result\":false,\"error\":[23,\"Low difficulty share\",null]}").unwrap() {
+            Msg::Response { id, ok, error, .. } => {
+                assert_eq!(id, 5);
+                assert!(!ok);
+                assert!(error.unwrap().contains("Low difficulty"));
+            }
+            _ => panic!(),
+        }
+        assert_eq!(parse_extranonce("7f"), (0x7f, 8));
+        assert_eq!(parse_extranonce(""), (0, 0));
+        assert!(submit_req(7, "a.b", "j", 0xabc, &[1; 32], &[2; 32]).contains("\"0x0000000000000abc\""));
+    }
+}

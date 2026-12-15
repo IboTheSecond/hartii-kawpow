@@ -6,3 +6,7 @@ pub mod vk;
 pub mod compile;
 pub mod glsl;
 pub mod gpu;
+pub mod json;
+pub mod miner;
+pub mod stratum;
+pub mod selftest;
