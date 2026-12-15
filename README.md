@@ -1,0 +1,84 @@
+# hartii-kawpow 0.1.0
+
+Native KawPoW GPU miner for Quai's SOAP KawPoW lane (MIT, Rust, **zero crates**, Vulkan compute loaded at run time).
+It is the GPU half of "mine Quai and Monero at the same time": it speaks standard KawPoW stratum to
+`hartii-miner` (`:3335`) or any go-quai KawPoW stratum, and its hash is bit-exact with go-quai's consensus code.
+
+**The idea: kernel generation per period.** KawPoW changes its random program every period (3 donor blocks, about 3 minutes
+on Ravencoin). The program (register indices, merge kinds, rotation amounts, math ops) does not depend on the header, so
+the miner turns each period's program into straight-line GLSL with every constant folded in (the 32 mix registers become
+plain variables), compiles it to SPIR-V with `glslc` (spawned, absolute path, cached on disk) and builds the compute
+pipeline on a **background thread** one to two periods ahead. At the period boundary the mining loop only swaps a pipeline
+handle: measured swap stall 0 ms (compile takes about 1 to 3 s against a 180 s period).
+
+## Status (honest)
+
+| Thing | State |
+|---|---|
+| KawPoW CPU reference (keccak-f800, KISS99, FNV, ethash cache + DAG item, per-period program, full hash) | **verified**: 15 of 15 real Ravencoin mainnet blocks reproduce the published mix hash and meet their own on-chain target |
+| GPU DAG generation (Vulkan compute) | **verified** vs CPU: 32 MiB DAG in 8 chunks (every chunk border), and the **real epoch-622 cache** with 1100 MiB DAG in the production 3 x 512 MiB layout |
+| GPU search kernel, per-period generated | **verified** vs CPU for periods 4001, 4002 (synthetic) and on the real cache: exact candidate set and mix hashes, 32-bit nonce carry, result cap |
+| Every nonce the GPU reports | re-computed on the CPU (light mode) before it is reported; mismatches are counted (`gpu_invalid`) and never submitted |
+| Stratum client + `mine` | **verified end to end** against the real `hartii-miner-oss` KawPoW server code with a real `quai_getBlockTemplate` answer: 88 shares found, 88 accepted, 0 rejected |
+| Full current-epoch DAG (5.86 GiB) on this machine's Iris Xe | **not run** (only about 4 GiB of RAM was free on the 16 GiB test machine; the DAG is shared system memory). The size check, 12-chunk layout and generator are exercised by tests; extrapolated DAG build time about 7 minutes |
+| Real Quai mainnet workshare found and accepted | **not done, and not possible on this GPU** (see "Reality check") |
+| Workgroup-size tuning, LDS/subgroup optimisation | **not done** (default local size 128; `--local` is exposed) |
+
+## Reality check: how much hash does Quai KawPoW need
+
+The live template (Cyprus-1, height 4,669,902, epoch 622) has share target `0x1c9a8 << 200`, i.e. **about 6.15e11 hashes per
+workshare**. Time per share = 6.15e11 / hashrate.
+
+| Hashrate | Time per workshare |
+|---|---|
+| 1.4 MH/s (this Intel Iris Xe, small synthetic DAG) | about 5 days |
+| 30 MH/s (a mid RTX card, optimized miners reach this on Ravencoin) | about 5.7 hours |
+| 60 MH/s | about 2.8 hours |
+
+So the Iris Xe is a correctness and development device only, as expected. A real RTX card is what makes the lane pay, and
+this Vulkan kernel (not yet hand-tuned) should be expected to land below optimized CUDA miners until tuned on real hardware.
+
+DAG size: epoch = donor height / 7500. At height 4,669,902 the epoch is 622: **DAG 5.86 GiB (6000 MiB), cache 93.7 MiB**.
+It grows 8 MiB per epoch (about 5.2 days): 6.41 GiB in a year, 6.95 GiB in two, 8 GiB around height 6.7 M. So a **6 GB card
+is already unusable (6000 MiB DAG + 94 MiB cache + driver overhead)**, 8 GB cards work for about four more years, 12 GB+ is
+comfortable. The miner refuses to start with a clear message when the largest memory heap cannot hold DAG + cache.
+
+## Build and run (Windows, no installs)
+
+```
+cargo build --release --offline           # std only; rust-toolchain.toml pins the GNU toolchain (gcc present)
+target\release\hartii-kawpow.exe info
+target\release\hartii-kawpow.exe selftest          # GPU vs CPU on a tiny synthetic epoch, about 10 s
+target\release\hartii-kawpow.exe bench --dag-mb 256 --duration 20 --bits 24
+target\release\hartii-kawpow.exe mine --pool 127.0.0.1:3335 --user <quai address>.gpu1 --dry-run
+cargo test --release --offline                      # 8 tests, about 45 s, includes the GPU test (skips without Vulkan)
+```
+
+`glslc` is found via `--glslc`, `HARTII_GLSLC`, `VULKAN_SDK`, then `C:/VulkanSDK/*/Bin`. The Vulkan loader `vulkan-1.dll`
+is opened with `LoadLibraryW` (no import library, no SDK environment variables needed at run time).
+
+`--dry-run` connects, mines and CPU-validates, but never sends `mining.submit`. `bench` is fully offline. Nothing in this
+repo signs or moves funds; the user string is only the pool login.
+
+## Design in one page
+
+* `keccak.rs`, `ethash.rs`, `kawpow.rs`: CPU reference, a straight port of go-quai `consensus/kawpow` plus a `Program`
+  form (the per-period step list) that the generator and the CPU interpreter share. Tests prove both forms agree.
+* `glsl.rs`: generates the search shader per period and the DAG shader per epoch. Search kernel: 16 invocations per hash
+  (the 16 KawPoW lanes), 32 mix registers as variables, the 16 KiB `cDag` in shared memory, the lane that owns each loop
+  publishes `mix[0]` through shared memory (double-buffered, one barrier per loop), every lane fetches its 16 B slice of
+  the 256 B DAG row, fnv reduction in shared memory, lane 0 runs the final keccak-f800 and compares the top 64 bits of the
+  digest to the target (the CPU re-checks all 256 bits).
+* DAG is split in 512 MiB chunk buffers (Intel allows only 1 GiB per storage buffer) and addressed with a generated `switch`.
+* `gpu.rs`: Vulkan device, staging upload, adaptive-slice DAG build (each submit kept near 100 ms, well under the Windows
+  2 s GPU watchdog), two result slots (double-buffered readback: one dispatch runs while the other is read and refilled),
+  batch size self-tuned to about 120 ms per dispatch.
+* `miner.rs`: epoch change (DAG rebuild), background `Kernels` compiler thread with prefetch of the next two periods,
+  nonce ranges (stratum extranonce is the top byte of the 64-bit nonce), CPU validation, status events.
+* `stratum.rs`: standard KawPoW stratum; submit is `[worker, job, "0x<nonce16>", "0x<header>", "0x<mix>"]`, mix = the 8 result
+  words little-endian, exactly what go-quai's stratum verifies.
+
+Byte-order facts verified against real chain data (they are easy to get wrong): the KawPoW input hash is the donor
+`sha256d` in **display order** (what `mining.notify` carries); the digest is compared **big-endian** to the target.
+
+See `docs/INTEGRATION.md` for the hartii-hub adapter and the JSON line format.

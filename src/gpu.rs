@@ -93,6 +93,7 @@ struct Slot {
     pub submitted: Instant,
 }
 
+#[allow(dead_code)]
 pub struct Engine {
     pub vk: Arc<Vk>,
     pub layout: Layout,
