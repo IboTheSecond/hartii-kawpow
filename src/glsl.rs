@@ -3,6 +3,7 @@
 //!    rotation amounts, math op selectors) is baked into straight-line code, so the 32 mix registers are plain variables.
 //!    This is the GPU-level equivalent of self-modifying code: every period (3 donor blocks) gets its own kernel.
 //!  * `dag_shader`: ethash DAG item generation for one epoch (cache row count and chunk layout baked in).
+use crate::fastdiv::FastMod;
 use crate::kawpow::{Program, Step, CDAG_WORDS, RAVENCOIN_KAWPOW};
 use crate::keccak::{PILN, RC64, ROTC};
 use std::fmt::Write;
@@ -182,6 +183,7 @@ pub fn search_shader(p: &Program, sp: &SearchParams) -> String {
     s.push_str("layout(push_constant) uniform PC { uint hh[8]; uint nonce_lo; uint nonce_hi; uint t0; uint t1; } pc;\n");
     let _ = writeln!(s, "shared uint sh_cdag[{}];\nshared uint sh_m0[2][{}];\nshared uint sh_lr[{}];", CDAG_WORDS, hpg, sp.local_size);
     let _ = writeln!(s, "const uint ROWS_MOD = {}u;\nconst uint MAXR = {}u;", modulus, MAX_RESULTS);
+    s.push_str(&FastMod::new(modulus).emit_glsl("fast_mod_rows"));
     s.push_str(
         "uint fnv1a(uint h, uint d) { return (h ^ d) * 0x01000193u; }\n\
 uint mulhi(uint a, uint b) { uint hi, lo; umulExtended(a, b, hi, lo); return hi; }\n\
@@ -218,7 +220,7 @@ uint bswap(uint x) { return ((x & 0xffu) << 24) | ((x & 0xff00u) << 8) | ((x >> 
     }
     s.push_str("  memoryBarrierShared(); barrier();\n  for (uint loop = 0u; loop < 64u; loop++) {\n");
     s.push_str("    if (lane == (loop & 15u)) sh_m0[loop & 1u][hid] = m0;\n    memoryBarrierShared(); barrier();\n");
-    s.push_str("    uint g = sh_m0[loop & 1u][hid] % ROWS_MOD;\n    uvec4 dg = fetch(g, (lane ^ loop) & 15u);\n");
+    s.push_str("    uint g = fast_mod_rows(sh_m0[loop & 1u][hid]);\n    uvec4 dg = fetch(g, (lane ^ loop) & 15u);\n");
     s.push_str(&program_body(p));
     s.push_str("  }\n  uint lr = 0x811c9dc5u;\n");
     for i in 0..32 {
@@ -244,6 +246,7 @@ pub fn dag_shader(cache_rows: u32, layout: &Layout, local_size: u32) -> String {
     }
     s.push_str("layout(push_constant) uniform PC { uint first; uint count; } pc;\n");
     let _ = writeln!(s, "const uint ROWS = {}u;", cache_rows);
+    s.push_str(&FastMod::new(cache_rows).emit_glsl("fast_mod_cache"));
     keccak_f1600_fn(&mut s);
     s.push_str("uint fnv(uint a, uint b) { return a * 0x01000193u ^ b; }\n");
     s.push_str("void put(uint idx, uvec4 a, uvec4 b, uvec4 c, uvec4 d) {\n");
@@ -257,7 +260,7 @@ pub fn dag_shader(cache_rows: u32, layout: &Layout, local_size: u32) -> String {
         }
         s.push_str("  }\n");
     }
-    s.push_str("}\nvoid main() {\n  uint gid = gl_GlobalInvocationID.x;\n  if (gid >= pc.count) return;\n  uint idx = pc.first + gid;\n  uint base = (idx % ROWS) * 4u;\n");
+    s.push_str("}\nvoid main() {\n  uint gid = gl_GlobalInvocationID.x;\n  if (gid >= pc.count) return;\n  uint idx = pc.first + gid;\n  uint base = fast_mod_cache(idx) * 4u;\n");
     s.push_str("  uvec4 q0 = cache.c[base], q1 = cache.c[base+1u], q2 = cache.c[base+2u], q3 = cache.c[base+3u];\n  q0.x ^= idx;\n");
     s.push_str("  uvec2 a[25];\n  a[0]=uvec2(q0.x,q0.y); a[1]=uvec2(q0.z,q0.w); a[2]=uvec2(q1.x,q1.y); a[3]=uvec2(q1.z,q1.w);\n  a[4]=uvec2(q2.x,q2.y); a[5]=uvec2(q2.z,q2.w); a[6]=uvec2(q3.x,q3.y); a[7]=uvec2(q3.z,q3.w);\n  a[8]=uvec2(1u,0x80000000u);\n  for (int i = 9; i < 25; i++) a[i] = uvec2(0u);\n  keccak_f1600(a);\n");
     for k in 0..8 {
@@ -265,7 +268,7 @@ pub fn dag_shader(cache_rows: u32, layout: &Layout, local_size: u32) -> String {
     }
     s.push_str("  for (uint i0 = 0u; i0 < 32u; i0++) {\n    uint ib = i0 * 16u;\n");
     for j in 0..16 {
-        let _ = writeln!(s, "    {{ uint p = fnv(idx ^ (ib + {j}u), x{j}) % ROWS * 4u; uvec4 r0 = cache.c[p], r1 = cache.c[p+1u], r2 = cache.c[p+2u], r3 = cache.c[p+3u];", j = j);
+        let _ = writeln!(s, "    {{ uint p = fast_mod_cache(fnv(idx ^ (ib + {j}u), x{j})) * 4u; uvec4 r0 = cache.c[p], r1 = cache.c[p+1u], r2 = cache.c[p+2u], r3 = cache.c[p+3u];", j = j);
         // each parent mixes all 16 words
         for (k, (r, comp)) in [(0, "x"), (0, "y"), (0, "z"), (0, "w"), (1, "x"), (1, "y"), (1, "z"), (1, "w"), (2, "x"), (2, "y"), (2, "z"), (2, "w"), (3, "x"), (3, "y"), (3, "z"), (3, "w")].iter().enumerate() {
             let _ = writeln!(s, "      x{k} = x{k} * 0x01000193u ^ r{r}.{c};", k = k, r = r, c = comp);

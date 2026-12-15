@@ -10,7 +10,7 @@ use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const USAGE: &str = "hartii-kawpow 0.1.0 - KawPoW GPU miner for Quai's SOAP KawPoW lane (Vulkan compute, per-period kernel generation)
+const USAGE: &str = "hartii-kawpow 0.2.0 - KawPoW GPU miner for Quai's SOAP KawPoW lane (Vulkan compute, per-period kernel generation, Granlund-Montgomery constant-divisor pass)
 
 USAGE
   hartii-kawpow info                         list the GPU and its limits
@@ -41,6 +41,7 @@ MINE OPTIONS
   --pass P           pool password (default x)
   --lock L           LMT lockup preference for hartii-miner / go-quai stratum: 0, 1 (3m), 2 (6m), 3 (12m)
   --floor BPS        optional UnlockDesk auto-sell discount floor in bps (0..3000, appended to stratum password)
+  --http-port PORT   optional localhost-only (127.0.0.1) HTTP JSON status server (GET /status)
   --dry-run          connect and mine, validate shares on the CPU, but NEVER send mining.submit
 ";
 
@@ -248,10 +249,27 @@ fn cmd_mine(a: &Args) {
     // bounded FIFO ring of recent job header hashes so job #65 never wipes the active job
     let headers: Arc<Mutex<stratum::JobHeaders>> = Arc::new(Mutex::new(stratum::JobHeaders::default()));
 
-    let (sh, st, pr2, hd) = (shared.clone(), stop.clone(), pr.clone(), headers.clone());
+    let http_state = Arc::new(Mutex::new(hartii_kawpow::status::HttpState {
+        version: env!("CARGO_PKG_VERSION"),
+        pool: pool.clone(),
+        status: miner::Status::default(),
+    }));
+    if let Some(hp) = a.num::<u16>("http-port") {
+        if let Err(e) = hartii_kawpow::status::spawn(hp, http_state.clone()) {
+            die(&e);
+        }
+        pr(&Event::Log(format!("http status API listening on http://127.0.0.1:{}/status", hp)));
+    }
+
+    let (sh, st, pr2, hd, hs) = (shared.clone(), stop.clone(), pr.clone(), headers.clone(), http_state.clone());
     let miner_thread = std::thread::spawn(move || {
         let r = miner::run(vk, opts, job_rx, &mut |e| {
             pr2(&e);
+            if let Event::Status(s) = &e {
+                if let Ok(mut g) = hs.lock() {
+                    g.status = s.clone();
+                }
+            }
             if let Event::Share(s) = &e {
                 if sh.dry_run {
                     pr2(&Event::Log(format!("dry-run: share for job {} NOT submitted", s.job_id)));
