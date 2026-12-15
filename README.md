@@ -1,4 +1,9 @@
-# hartii-kawpow 0.1.0
+# hartii-kawpow 0.1.0 (BETA)
+
+> **Beta.** Verified bit-exact against go-quai's KawPoW and real Ravencoin blocks, and 88/88 shares accepted by
+> `hartii-miner`'s KawPoW lane in a local end-to-end test. It has **not** yet mined the full current-epoch DAG
+> (5.86 GiB) or found a share on a real dedicated GPU; tuning for NVIDIA/AMD is not done. Use at your own risk,
+> start with a dry run, and report issues.
 
 Native KawPoW GPU miner for Quai's SOAP KawPoW lane (MIT, Rust, **zero crates**, Vulkan compute loaded at run time).
 It is the GPU half of "mine Quai and Monero at the same time": it speaks standard KawPoW stratum to
