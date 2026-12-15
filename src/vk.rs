@@ -306,6 +306,16 @@ pub struct PhysProps2 {
     pub props: [u8; 824],
 }
 
+#[repr(C)]
+pub struct QueryPoolCreateInfo {
+    pub sType: u32,
+    pub pNext: *const c_void,
+    pub flags: u32,
+    pub queryType: u32,
+    pub queryCount: u32,
+    pub pipelineStatistics: u32,
+}
+
 macro_rules! device_fns {
     ($( $name:ident : fn($($an:ident : $at:ty),*) -> $ret:ty ),* $(,)?) => {
         pub struct DevFns { $( pub $name: unsafe extern "system" fn($($at),*) -> $ret, )* }
@@ -362,6 +372,10 @@ device_fns! {
     QueueSubmit: fn(q: usize, n: u32, si: *const SubmitInfo, f: Handle) -> VkResult,
     QueueWaitIdle: fn(q: usize) -> VkResult,
     DeviceWaitIdle: fn(d: usize) -> VkResult,
+    CreateQueryPool: fn(d: usize, ci: *const QueryPoolCreateInfo, a: *const c_void, p: *mut Handle) -> VkResult,
+    CmdResetQueryPool: fn(cb: usize, p: Handle, first: u32, n: u32) -> (),
+    CmdWriteTimestamp: fn(cb: usize, stage: u32, p: Handle, q: u32) -> (),
+    GetQueryPoolResults: fn(d: usize, p: Handle, first: u32, n: u32, size: usize, data: *mut c_void, stride: u64, flags: u32) -> VkResult,
 }
 
 pub struct MemType {
@@ -405,6 +419,8 @@ pub struct Vk {
     pub device: usize,
     pub queue: usize,
     pub qfam: u32,
+    /// valid bits of timestamp queries on the compute queue (0 = unsupported)
+    pub ts_bits: u32,
     pub f: DevFns,
     pub info: DeviceInfo,
     gipa: unsafe extern "system" fn(usize, *const c_char) -> *const c_void,
@@ -538,7 +554,8 @@ impl Vk {
             let f = DevFns::load(gdpa, device)?;
             let mut queue = 0usize;
             (f.GetDeviceQueue)(device, fam, 0, &mut queue);
-            Ok(Vk { _lib: lib, instance, phys, device, queue, qfam: fam, f, info, gipa })
+            let ts_bits = qf[fam as usize].timestampValidBits;
+            Ok(Vk { _lib: lib, instance, phys, device, queue, qfam: fam, ts_bits, f, info, gipa })
         }
     }
 

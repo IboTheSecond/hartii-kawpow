@@ -1,5 +1,5 @@
 use hartii_kawpow::kawpow::to_hex;
-use hartii_kawpow::miner::{self, Event, Job, MinerOpts};
+use hartii_kawpow::miner::{self, Event, Job, MinerOpts, Synth};
 use hartii_kawpow::stratum::{self, Msg};
 use hartii_kawpow::vk::Vk;
 use std::collections::HashMap;
@@ -27,6 +27,9 @@ COMMON OPTIONS
   --json             machine readable: one JSON object per line on stdout (see docs/INTEGRATION.md)
   --status SEC       status interval (default 10)
   --duration SEC     stop after SEC seconds
+  --prebuild M       next-epoch DAG pre-build: auto (default; only if two DAGs fit in device memory), on, off
+  --prebuild-window F  last fraction of the epoch in which pre-building starts (default 0.10 = last 750 donor blocks)
+  --prebuild-share F   GPU time share of the background build (default 0.08)
 
 BENCH OPTIONS
   --height H         donor height that selects epoch and period (default 4669902, the Quai KawPoW epoch 622 at time of writing)
@@ -116,6 +119,15 @@ fn miner_opts(a: &Args) -> MinerOpts {
         o.status_secs = s;
     }
     o.max_seconds = a.num::<f64>("duration");
+    if let Some(p) = a.kv.get("prebuild") {
+        o.prebuild = hartii_kawpow::prebuild::Mode::parse(p).unwrap_or_else(|| die("--prebuild must be auto, on or off"));
+    }
+    if let Some(w) = a.num::<f64>("prebuild-window") {
+        o.prebuild_window = w;
+    }
+    if let Some(w) = a.num::<f64>("prebuild-share") {
+        o.prebuild_share = w;
+    }
     o
 }
 
@@ -144,7 +156,7 @@ fn cmd_bench(a: &Args) {
     opts.max_seconds = Some(secs);
     let height = a.num::<u64>("height").unwrap_or(4669902);
     if let Some(mb) = a.num::<u64>("dag-mb") {
-        opts.fixed_dag = Some((height / 7500, 4 << 20, mb << 20));
+        opts.synth = Some(Synth { cache_bytes: 4 << 20, dataset_base: mb << 20, dataset_step: 0, epoch_len: 7500 });
         pr(&Event::Log(format!("SYNTHETIC DAG {} MiB (not the real epoch): hashrate is only indicative", mb)));
     }
     let bits = a.num::<u32>("bits").unwrap_or(20).min(60);
@@ -219,7 +231,7 @@ fn cmd_mine(a: &Args) {
     let mut opts = opts;
     if let Some(mb) = a.num::<u64>("test-dag-mb") {
         // TEST ONLY: synthetic small DAG so a pool flow can be exercised without the 6 GiB epoch DAG. Mix hashes will NOT verify on a real node.
-        opts.fixed_dag = Some((622, 4 << 20, mb << 20));
+        opts.synth = Some(Synth { cache_bytes: 4 << 20, dataset_base: mb << 20, dataset_step: 0, epoch_len: 7500 });
         pr(&Event::Log(format!("TEST MODE: synthetic {} MiB DAG, shares are not valid on the real network", mb)));
     }
     let dry = a.flag("dry-run");

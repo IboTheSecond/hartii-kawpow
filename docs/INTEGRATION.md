@@ -26,6 +26,8 @@ rig.gpuMiner.args = ["-a","kawpow","-o","{pool}","-u","{user}","-p","x"]       #
 | `job` | `id`, `height`, `period`, `epoch` |
 | `dag` | `epoch`, `bytes`, `chunks`, `seconds`, `cache_seconds` |
 | `kernel` | `period`, `compile_ms`, `spv_cached`, `compiled_ahead` |
+| `prebuild` | `epoch`, `plan` (`Full` / `CacheOnly`), `state` |
+| `epoch` | `epoch`, `prebuilt` (true = adopted without rebuild), `stall_ms` |
 | `swap` | `period`, `stall_ms` (0 when the next kernel was compiled ahead) |
 | `share` | `job`, `nonce` (`0x` + 16 hex), `mix`, `digest`, `stale` (CPU-validated) |
 | `status` (every `--status` s, default 10) | `hashrate_hs`, `avg_hashrate_hs`, `hashes`, `shares_found`, `gpu_invalid`, `dropped_results`, `height`, `period`, `epoch`, `batch`, `uptime_s`, `kernel_stalls` |
@@ -41,6 +43,5 @@ core for the CPU-side validation and the stratum thread; keep XMRig at `threads 
 ## Notes for operators
 
 * First start of an epoch builds the 94 MiB cache on the CPU (about 8 s) and the DAG on the GPU (about 8 minutes on an
-  Iris Xe class GPU, about 10 to 30 s on a desktop card). Epoch change (every 7500 donor blocks, about 5.2 days) repeats it:
-  expect a gap in hashrate then (pre-building the next epoch's DAG needs 2x memory and is not implemented).
+  Iris Xe class GPU, about 10 to 30 s on a desktop card). Epoch change (every 7500 donor blocks, about 5.2 days) is pre-built in the background when the device has room for two DAGs (see README, `--prebuild`); otherwise there is a gap equal to the GPU DAG build time.
 * SPIR-V per period is cached in `--cache-dir` (default `./cache`).

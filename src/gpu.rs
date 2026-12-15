@@ -111,6 +111,18 @@ pub struct Engine {
     cb_one: usize,
     fence_one: Handle,
     slots: [Slot; 2],
+    dag_job: Option<DagJob>,
+    qpool: Handle,
+}
+
+struct DagJob {
+    pipe: Handle,
+    module: Handle,
+    first: u64,
+    total: u64,
+    count: u64,
+    lo_ms: u64,
+    hi_ms: u64,
 }
 
 impl Engine {
@@ -166,9 +178,14 @@ impl Engine {
                 (vk.f.UpdateDescriptorSets)(vk.device, 1, &w, 0, null());
                 Ok(Slot { out, cb: cbs[i + 1], fence: fences[i + 1], set: sets[i + 1], in_flight: false, tag: 0, period: 0, nonce_start: 0, hashes: 0, submitted: Instant::now() })
             };
+            let mut qpool = 0;
+            if vk.ts_bits > 0 {
+                let qci = QueryPoolCreateInfo { sType: 11, pNext: null(), flags: 0, queryType: 2, queryCount: 2, pipelineStatistics: 0 };
+                check((vk.f.CreateQueryPool)(vk.device, &qci, null(), &mut qpool), "vkCreateQueryPool")?;
+            }
             let s0 = mk_slot(0)?;
             let s1 = mk_slot(1)?;
-            Ok(Engine { vk, layout, local, glslc, cache_dir, opt, set_layout, pipe_layout, pool, gen_set: sets[0], chunks: vec![], cache_buf: None, cmd_pool, cb_one: cbs[0], fence_one: fences[0], slots: [s0, s1] })
+            Ok(Engine { vk, layout, local, glslc, cache_dir, opt, set_layout, pipe_layout, pool, gen_set: sets[0], chunks: vec![], cache_buf: None, cmd_pool, cb_one: cbs[0], fence_one: fences[0], slots: [s0, s1], dag_job: None, qpool })
         }
     }
 
@@ -234,6 +251,12 @@ impl Engine {
 
     pub fn free_dag(&mut self) {
         self.vk.wait_idle();
+        if let Some(j) = self.dag_job.take() {
+            unsafe {
+                (self.vk.f.DestroyPipeline)(self.vk.device, j.pipe, null());
+                (self.vk.f.DestroyShaderModule)(self.vk.device, j.module, null());
+            }
+        }
         for c in self.chunks.drain(..) {
             self.vk.free_buffer(&c);
         }
@@ -242,27 +265,32 @@ impl Engine {
         }
     }
 
-    /// Allocate the DAG chunks and fill `limit_items` (or all) 64-byte items from the cache on the GPU.
-    pub fn build_dag(&mut self, cache: &[u32], limit_items: Option<u64>, log: &mut dyn FnMut(String)) -> Result<Duration, String> {
-        let t0 = Instant::now();
+    /// Allocate the DAG chunks and prepare incremental generation of `limit_items` (or all) 64-byte items.
+    /// `lo_ms`/`hi_ms`: each dispatch is sized to take between these (blocking build: 60/250, background pre-build: 10/40).
+    pub fn begin_dag(&mut self, cache: &[u32], limit_items: Option<u64>, lo_ms: u64, hi_ms: u64) -> Result<(), String> {
         self.free_dag();
         let nch = self.layout.chunks();
         let cache_bytes: &[u8] = unsafe { std::slice::from_raw_parts(cache.as_ptr() as *const u8, cache.len() * 4) };
         let cb = self.vk.buffer(cache_bytes.len() as u64, BUF_STORAGE | BUF_TRANSFER_DST, MEM_DEVICE_LOCAL, false)?;
         self.upload(&cb, cache_bytes)?;
+        self.cache_buf = Some(cb);
         for i in 0..nch {
             let sz = self.layout.chunk_size(i);
-            let b = self.vk.buffer_ex(sz, BUF_STORAGE | BUF_TRANSFER_SRC, MEM_DEVICE_LOCAL, MEM_HOST_VISIBLE, false).map_err(|e| format!("DAG chunk {}/{} ({} MiB): {}", i + 1, nch, sz >> 20, e))?;
-            self.chunks.push(b);
+            match self.vk.buffer_ex(sz, BUF_STORAGE | BUF_TRANSFER_SRC, MEM_DEVICE_LOCAL, MEM_HOST_VISIBLE, false) {
+                Ok(b) => self.chunks.push(b),
+                Err(e) => {
+                    self.free_dag();
+                    return Err(format!("DAG chunk {}/{} ({} MiB): {}", i + 1, nch, sz >> 20, e));
+                }
+            }
         }
-        // descriptors: gen set (cache + chunks) and both slot sets (chunks)
-        self.write_bindings(self.gen_set, 0, &[&cb]);
+        let cbuf = self.cache_buf.as_ref().unwrap();
+        self.write_bindings(self.gen_set, 0, &[cbuf]);
         let refs: Vec<&Buf> = self.chunks.iter().collect();
         self.write_bindings(self.gen_set, 1, &refs);
         for s in &self.slots {
             self.write_bindings(s.set, 1, &refs);
         }
-        self.cache_buf = Some(cb);
         let rows = (cache.len() / 16) as u32;
         let src = glsl::dag_shader(rows, &self.layout, 64);
         let key = format!("dag-r{}-d{}-c{}", rows, self.layout.dataset_bytes, self.layout.chunk_shift);
@@ -270,39 +298,86 @@ impl Engine {
         let module = self.vk.shader_module(&spv)?;
         let pipe = make_pipeline(&self.vk, module, self.pipe_layout)?;
         let total = limit_items.unwrap_or(self.layout.dataset_bytes / 64).min(self.layout.dataset_bytes / 64);
-        let mut first = 0u64;
-        let mut count = 1u64 << 14;
-        let mut last_log = Instant::now();
-        let t_gen = Instant::now();
-        while first < total {
-            let n = count.min(total - first);
-            let groups = ((n + 63) / 64) as u32;
-            let pc = [first as u32, n as u32];
-            let t = Instant::now();
-            self.one_shot(|cb| unsafe {
-                (self.vk.f.CmdBindPipeline)(cb, 1, pipe);
-                (self.vk.f.CmdBindDescriptorSets)(cb, 1, self.pipe_layout, 0, 1, &self.gen_set, 0, null());
-                (self.vk.f.CmdPushConstants)(cb, self.pipe_layout, COMPUTE, 0, 8, pc.as_ptr() as *const _);
-                (self.vk.f.CmdDispatch)(cb, groups, 1, 1);
-            })?;
-            let dt = t.elapsed();
-            first += n;
-            // keep every submission well under the Windows 2 s GPU watchdog
-            if dt < Duration::from_millis(60) {
-                count = (count * 2).min(1 << 22);
-            } else if dt > Duration::from_millis(250) {
-                count = (count / 2).max(1 << 10);
+        self.dag_job = Some(DagJob { pipe, module, first: 0, total, count: 1 << 12, lo_ms, hi_ms });
+        Ok(())
+    }
+
+    /// Run ONE dispatch of the incremental DAG build. Returns (time it took, finished).
+    /// `overhead`: expected time the dispatch spends queued behind in-flight mining work; it is subtracted to estimate the real GPU time.
+    pub fn dag_step(&mut self, overhead: Duration) -> Result<(Duration, bool), String> {
+        let mut j = self.dag_job.take().ok_or("no DAG build in progress")?;
+        let n = j.count.min(j.total - j.first);
+        let groups = ((n + 63) / 64) as u32;
+        let pc = [j.first as u32, n as u32];
+        let t = Instant::now();
+        let timed = self.qpool != 0;
+        let r = self.one_shot(|cb| unsafe {
+            if timed {
+                (self.vk.f.CmdResetQueryPool)(cb, self.qpool, 0, 2);
+                // execution barrier: the start timestamp is taken only after earlier compute work (mining) has finished
+                let mb = MemoryBarrier { sType: ST_MEMORY_BARRIER, pNext: null(), srcAccessMask: ACCESS_SHADER_WRITE, dstAccessMask: ACCESS_SHADER_READ | ACCESS_SHADER_WRITE };
+                (self.vk.f.CmdPipelineBarrier)(cb, STAGE_COMPUTE, STAGE_COMPUTE, 0, 1, &mb, 0, null(), 0, null());
+                (self.vk.f.CmdWriteTimestamp)(cb, STAGE_COMPUTE, self.qpool, 0);
             }
-            if last_log.elapsed() > Duration::from_secs(10) {
-                let done = first as f64 / total as f64;
-                let el = t_gen.elapsed().as_secs_f64();
-                log(format!("DAG {:.1}% ({:.0} s elapsed, eta {:.0} s, batch {} items)", done * 100.0, el, el / done - el, count));
-                last_log = Instant::now();
+            (self.vk.f.CmdBindPipeline)(cb, 1, j.pipe);
+            (self.vk.f.CmdBindDescriptorSets)(cb, 1, self.pipe_layout, 0, 1, &self.gen_set, 0, null());
+            (self.vk.f.CmdPushConstants)(cb, self.pipe_layout, COMPUTE, 0, 8, pc.as_ptr() as *const _);
+            (self.vk.f.CmdDispatch)(cb, groups, 1, 1);
+            if timed {
+                (self.vk.f.CmdWriteTimestamp)(cb, 0x2000, self.qpool, 1);
+            }
+        });
+        let raw = t.elapsed();
+        let mut dt = raw.saturating_sub(overhead).max(raw / 5);
+        if timed && r.is_ok() {
+            let mut ts = [0u64; 2];
+            let ok = unsafe { (self.vk.f.GetQueryPoolResults)(self.vk.device, self.qpool, 0, 2, 16, ts.as_mut_ptr() as *mut _, 8, 3) };
+            if ok == 0 {
+                let mask = if self.vk.ts_bits >= 64 { u64::MAX } else { (1u64 << self.vk.ts_bits) - 1 };
+                let ticks = ts[1].wrapping_sub(ts[0]) & mask;
+                dt = Duration::from_nanos((ticks as f64 * self.vk.info.timestamp_period as f64) as u64);
             }
         }
-        unsafe {
-            (self.vk.f.DestroyPipeline)(self.vk.device, pipe, null());
-            (self.vk.f.DestroyShaderModule)(self.vk.device, module, null());
+        if let Err(e) = r {
+            self.dag_job = Some(j);
+            return Err(e);
+        }
+        j.first += n;
+        if dt < Duration::from_millis(j.lo_ms) {
+            j.count = (j.count * 2).min(1 << 22);
+        } else if dt > Duration::from_millis(j.hi_ms) {
+            j.count = (j.count / 2).max(1 << 9);
+        }
+        if j.first >= j.total {
+            unsafe {
+                (self.vk.f.DestroyPipeline)(self.vk.device, j.pipe, null());
+                (self.vk.f.DestroyShaderModule)(self.vk.device, j.module, null());
+            }
+            return Ok((dt, true));
+        }
+        self.dag_job = Some(j);
+        Ok((dt, false))
+    }
+    pub fn dag_progress(&self) -> Option<f64> {
+        self.dag_job.as_ref().map(|j| j.first as f64 / j.total.max(1) as f64)
+    }
+
+    /// Blocking build (slices kept well under the Windows 2 s GPU watchdog).
+    pub fn build_dag(&mut self, cache: &[u32], limit_items: Option<u64>, log: &mut dyn FnMut(String)) -> Result<Duration, String> {
+        let t0 = Instant::now();
+        self.begin_dag(cache, limit_items, 60, 250)?;
+        let mut last_log = Instant::now();
+        loop {
+            let (_, done) = self.dag_step(Duration::ZERO)?;
+            if done {
+                break;
+            }
+            if last_log.elapsed() > Duration::from_secs(10) {
+                let p = self.dag_progress().unwrap_or(0.0).max(1e-9);
+                let el = t0.elapsed().as_secs_f64();
+                log(format!("DAG {:.1}% ({:.0} s elapsed, eta {:.0} s)", p * 100.0, el, el / p - el));
+                last_log = Instant::now();
+            }
         }
         Ok(t0.elapsed())
     }

@@ -27,6 +27,7 @@ handle: measured swap stall 0 ms with periods of 8 s or more (compile takes abou
 | Stratum client + `mine` | **verified end to end** against the real `hartii-miner-oss` KawPoW server code with a real `quai_getBlockTemplate` answer: 88 shares found, 88 accepted, 0 rejected |
 | Full current-epoch DAG (5.86 GiB) on this machine's Iris Xe | **not run** (only about 4 GiB of RAM was free on the 16 GiB test machine; the DAG is shared system memory). The size check, 12-chunk layout and generator are exercised by tests; extrapolated DAG build time about 8 minutes |
 | Real Quai mainnet workshare found and accepted | **not done, and not possible on this GPU** (see "Reality check") |
+| Next-epoch DAG pre-build (`--prebuild auto|on|off`) | **implemented and tested on synthetic small epochs** (see below); not exercised with the real 5.86 GiB DAG |
 | Workgroup-size tuning, LDS/subgroup optimisation | **not done** (default local size 128; `--local` is exposed) |
 
 ## Reality check: how much hash does Quai KawPoW need
@@ -85,5 +86,22 @@ repo signs or moves funds; the user string is only the pool login.
 
 Byte-order facts verified against real chain data (they are easy to get wrong): the KawPoW input hash is the donor
 `sha256d` in **display order** (what `mining.notify` carries); the digest is compared **big-endian** to the target.
+
+## Epoch rollover: pre-build
+
+Every 7500 donor blocks (about 5.2 days) the DAG changes. Without help the miner would stop for the whole DAG build
+(about 8 minutes on an Iris Xe class GPU, 10 to 30 s on a desktop card). With `--prebuild auto` (default):
+
+* In the last 10% of the epoch (`--prebuild-window 0.10`, the last 750 donor blocks, about 12 h) the miner builds the next
+  epoch's 94 MiB light cache on a CPU thread. This is always done (cheap) unless `--prebuild off`.
+* **If the device can hold two DAGs** (current DAG + next DAG + both caches + 768 MiB headroom fit in the largest memory heap)
+  the next DAG is also built on the GPU in the background, as small dispatches (about 10 to 30 ms) paced to use about 8% of
+  GPU time (`--prebuild-share 0.08`), interleaved with mining. Then the first kernels of the new epoch are compiled ahead.
+  At the boundary the miner drains the two in-flight batches, adopts the new DAG and kernels and frees the old DAG: no rebuild, a pause of one batch drain (measured 0.4 s on the Iris Xe in the synthetic test, 0 hashes lost to a rebuild). In the synthetic test the hashrate during the build stayed at 1.64 to 1.77 MH/s against 1.70 before it (no measurable drop; GPU time of the build is measured with timestamp queries, about 2% of wall time at the 8% setting).
+* **If it cannot** (today: the current DAG is 5.86 GiB, so two need about 12.6 GiB: only 16 GiB+ cards qualify; a 12 GiB card
+  and this 8 GiB machine do not) it falls back to a rebuild right after the boundary that reuses the pre-built cache: expected
+  gap = GPU DAG build time only (about 8 minutes on an Iris Xe, 10 to 30 s on a desktop card), no 8 s CPU phase.
+* `--prebuild on` always tries to allocate the second DAG (an allocation failure falls back as above); `off` disables both.
+* JSON events: `prebuild` (`started`, `cache-ready`, `dag-ready`, `fallback`) and `epoch` (`prebuilt`, `stall_ms`).
 
 See `docs/INTEGRATION.md` for the hartii-hub adapter and the JSON line format.

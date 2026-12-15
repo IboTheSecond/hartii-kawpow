@@ -10,3 +10,4 @@ pub mod json;
 pub mod miner;
 pub mod stratum;
 pub mod selftest;
+pub mod prebuild;
