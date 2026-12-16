@@ -1,4 +1,4 @@
-# hartii-kawpow 0.1.1 (BETA)
+# hartii-kawpow 0.4.0 (BETA)
 
 > **Beta.** Verified bit-exact against go-quai's KawPoW and real Ravencoin blocks, and 88/88 shares accepted by
 > `hartii-miner`'s KawPoW lane in a local end-to-end test. It has **not** yet mined the full current-epoch DAG
@@ -28,7 +28,7 @@ handle: measured swap stall 0 ms with periods of 8 s or more (compile takes abou
 | Full current-epoch DAG (5.86 GiB) on this machine's Iris Xe | **not run** (only about 4 GiB of RAM was free on the 16 GiB test machine; the DAG is shared system memory). The size check, 12-chunk layout and generator are exercised by tests; extrapolated DAG build time about 8 minutes |
 | Real Quai mainnet workshare found and accepted | **not done, and not possible on this GPU** (see "Reality check") |
 | Next-epoch DAG pre-build (`--prebuild auto|on|off`) | **implemented and tested on synthetic small epochs** (see below); not exercised with the real 5.86 GiB DAG |
-| Workgroup-size tuning, LDS/subgroup optimisation | **not done** (default local size 128; `--local` is exposed) |
+| LDS / subgroup / ALU specialisation (`v0.4.0`) | **implemented & SPIR-V verified**: `subgroupShuffleXor` convergent reduction (exact `16,384 B` LDS, 1 barrier/kernel), Granlund-Montgomery fast `umulExtended` modulo, unrolled Keccak, adaptive `2 GiB` DAG chunks (physical RTX/RDNA MH/s measurement pending) |
 
 ## Reality check: how much hash does Quai KawPoW need
 
