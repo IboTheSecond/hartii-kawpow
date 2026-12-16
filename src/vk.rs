@@ -565,11 +565,11 @@ impl Vk {
             let nheaps = u32_at(&mp, 260) as usize;
             let mem_types = (0..ntypes).map(|i| MemType { flags: u32_at(&mp, 4 + i * 8), heap: u32_at(&mp, 8 + i * 8) }).collect();
             let heaps = (0..nheaps).map(|i| Heap { size: u64_at(&mp, 264 + i * 16), flags: u32_at(&mp, 272 + i * 16) }).collect();
-            // VK_SHADER_STAGE_COMPUTE_BIT = 0x20, VK_SUBGROUP_FEATURE_SHUFFLE_BIT = 0x10.
+            // VK_SHADER_STAGE_COMPUTE_BIT = 0x20, VK_SUBGROUP_FEATURE_SHUFFLE_BIT = 0x10, VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT = 0x20.
             // NVIDIA (0x10de, fixed warp=32) and AMD (0x1002, fixed wave=32/64) guarantee all 16 KawPoW lanes share one subgroup;
             // Intel (0x8086) can dynamically spill high-register shaders down to SIMD8, so keep shared-mem broadcast on Intel.
             let vendor_id = u32_at(&props, 8);
-            let subgroup_shuffle = sg.subgroupSize >= 16 && (sg.supportedStages & 0x20) != 0 && (sg.supportedOperations & 0x10) != 0 && vendor_id != 0x8086;
+            let subgroup_shuffle = sg.subgroupSize >= 16 && (sg.supportedStages & 0x20) != 0 && (sg.supportedOperations & 0x30) == 0x30 && vendor_id != 0x8086;
             let info = DeviceInfo {
                 name,
                 vendor_id: u32_at(&props, 8),

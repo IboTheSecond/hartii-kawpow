@@ -23,6 +23,21 @@ impl Layout {
     pub fn new(dataset_bytes: u64) -> Layout {
         Layout { dataset_bytes, chunk_shift: DEFAULT_CHUNK_SHIFT }
     }
+    /// Pick the largest power-of-two chunk size (up to 2 GiB) that fits inside both `maxStorageBufferRange`
+    /// and `maxMemoryAllocationSize`, cutting a 6 GiB DAG from 12 descriptor chunks down to 3 on RTX/RDNA GPUs.
+    pub fn for_device(dataset_bytes: u64, max_storage_buffer_range: u32, max_alloc_size: u64) -> Layout {
+        let max_range = max_storage_buffer_range as u64;
+        let max_alloc = if max_alloc_size == 0 { max_range } else { max_alloc_size };
+        let cap = max_range.min(max_alloc);
+        let chunk_shift = if cap >= (1u64 << 31) {
+            31 // 2 GiB chunks -> 3 chunks for 6 GiB DAG
+        } else if cap >= (1u64 << 30) {
+            30 // 1 GiB chunks -> 6 chunks for 6 GiB DAG
+        } else {
+            DEFAULT_CHUNK_SHIFT // 512 MiB chunks -> 12 chunks
+        };
+        Layout { dataset_bytes, chunk_shift }
+    }
     pub fn chunk_bytes(&self) -> u64 {
         1u64 << self.chunk_shift
     }
@@ -70,58 +85,60 @@ fn rot64(e: &str, n: u32) -> String {
     }
 }
 
-/// keccak-f800 (22 rounds), straight-line round body, `uint st[25]` in/out.
+/// keccak-f800 (22 rounds), fully unrolled with immediate round constants (zero dynamic array indexing or local-memory spills).
 fn keccak_f800_fn(out: &mut String) {
-    out.push_str("const uint RC800[24] = uint[24](");
-    let rc: Vec<String> = RC64.iter().map(|r| format!("{:#010x}u", (*r as u32))).collect();
-    out.push_str(&rc.join(","));
-    out.push_str(");\nvoid keccak_f800(inout uint a[25]) {\n  for (int r = 0; r < 22; r++) {\n");
-    for i in 0..5 {
-        let _ = writeln!(out, "    uint c{i} = a[{i}]^a[{}]^a[{}]^a[{}]^a[{}];", i + 5, i + 10, i + 15, i + 20);
+    out.push_str("void keccak_f800(inout uint a[25]) {\n");
+    for r in 0..22 {
+        out.push_str("  {\n");
+        for i in 0..5 {
+            let _ = writeln!(out, "    uint c{i} = a[{i}]^a[{}]^a[{}]^a[{}]^a[{}];", i + 5, i + 10, i + 15, i + 20);
+        }
+        for i in 0..5 {
+            let _ = writeln!(out, "    uint d{i} = c{} ^ {};", (i + 4) % 5, rot32(&format!("c{}", (i + 1) % 5), 1));
+        }
+        for i in 0..25 {
+            let _ = writeln!(out, "    a[{i}] ^= d{};", i % 5);
+        }
+        out.push_str("    uint t = a[1];\n");
+        for i in 0..24 {
+            let j = PILN[i];
+            let _ = writeln!(out, "    {{ uint b = a[{j}]; a[{j}] = {}; t = b; }}", rot32("t", ROTC[i]));
+        }
+        for j in (0..25).step_by(5) {
+            let _ = writeln!(out, "    {{ uint b0=a[{}],b1=a[{}],b2=a[{}],b3=a[{}],b4=a[{}];", j, j + 1, j + 2, j + 3, j + 4);
+            let _ = writeln!(out, "      a[{}]^=~b1&b2; a[{}]^=~b2&b3; a[{}]^=~b3&b4; a[{}]^=~b4&b0; a[{}]^=~b0&b1; }}", j, j + 1, j + 2, j + 3, j + 4);
+        }
+        let _ = writeln!(out, "    a[0] ^= {:#010x}u;\n  }}", RC64[r] as u32);
     }
-    for i in 0..5 {
-        let _ = writeln!(out, "    uint d{i} = c{} ^ {};", (i + 4) % 5, rot32(&format!("c{}", (i + 1) % 5), 1));
-    }
-    for i in 0..25 {
-        let _ = writeln!(out, "    a[{i}] ^= d{};", i % 5);
-    }
-    out.push_str("    uint t = a[1];\n");
-    for i in 0..24 {
-        let j = PILN[i];
-        let _ = writeln!(out, "    {{ uint b = a[{j}]; a[{j}] = {}; t = b; }}", rot32("t", ROTC[i]));
-    }
-    for j in (0..25).step_by(5) {
-        let _ = writeln!(out, "    {{ uint b0=a[{}],b1=a[{}],b2=a[{}],b3=a[{}],b4=a[{}];", j, j + 1, j + 2, j + 3, j + 4);
-        let _ = writeln!(out, "      a[{}]^=~b1&b2; a[{}]^=~b2&b3; a[{}]^=~b3&b4; a[{}]^=~b4&b0; a[{}]^=~b0&b1; }}", j, j + 1, j + 2, j + 3, j + 4);
-    }
-    out.push_str("    a[0] ^= RC800[r];\n  }\n}\n");
+    out.push_str("}\n");
 }
 
-/// keccak-f1600 on uvec2 lanes (x = low word, y = high word).
+/// keccak-f1600 (24 rounds) on uvec2 lanes (x = low word, y = high word), fully unrolled with immediate round constants.
 fn keccak_f1600_fn(out: &mut String) {
-    out.push_str("const uvec2 RC1600[24] = uvec2[24](");
-    let rc: Vec<String> = RC64.iter().map(|r| format!("uvec2({:#010x}u,{:#010x}u)", *r as u32, (*r >> 32) as u32)).collect();
-    out.push_str(&rc.join(","));
-    out.push_str(");\nvoid keccak_f1600(inout uvec2 a[25]) {\n  for (int r = 0; r < 24; r++) {\n");
-    for i in 0..5 {
-        let _ = writeln!(out, "    uvec2 c{i} = a[{i}]^a[{}]^a[{}]^a[{}]^a[{}];", i + 5, i + 10, i + 15, i + 20);
+    out.push_str("void keccak_f1600(inout uvec2 a[25]) {\n");
+    for r in 0..24 {
+        out.push_str("  {\n");
+        for i in 0..5 {
+            let _ = writeln!(out, "    uvec2 c{i} = a[{i}]^a[{}]^a[{}]^a[{}]^a[{}];", i + 5, i + 10, i + 15, i + 20);
+        }
+        for i in 0..5 {
+            let _ = writeln!(out, "    uvec2 d{i} = c{} ^ {};", (i + 4) % 5, rot64(&format!("c{}", (i + 1) % 5), 1));
+        }
+        for i in 0..25 {
+            let _ = writeln!(out, "    a[{i}] ^= d{};", i % 5);
+        }
+        out.push_str("    uvec2 t = a[1];\n");
+        for i in 0..24 {
+            let j = PILN[i];
+            let _ = writeln!(out, "    {{ uvec2 b = a[{j}]; a[{j}] = {}; t = b; }}", rot64("t", ROTC[i]));
+        }
+        for j in (0..25).step_by(5) {
+            let _ = writeln!(out, "    {{ uvec2 b0=a[{}],b1=a[{}],b2=a[{}],b3=a[{}],b4=a[{}];", j, j + 1, j + 2, j + 3, j + 4);
+            let _ = writeln!(out, "      a[{}]^=~b1&b2; a[{}]^=~b2&b3; a[{}]^=~b3&b4; a[{}]^=~b4&b0; a[{}]^=~b0&b1; }}", j, j + 1, j + 2, j + 3, j + 4);
+        }
+        let _ = writeln!(out, "    a[0] ^= uvec2({:#010x}u,{:#010x}u);\n  }}", RC64[r] as u32, (RC64[r] >> 32) as u32);
     }
-    for i in 0..5 {
-        let _ = writeln!(out, "    uvec2 d{i} = c{} ^ {};", (i + 4) % 5, rot64(&format!("c{}", (i + 1) % 5), 1));
-    }
-    for i in 0..25 {
-        let _ = writeln!(out, "    a[{i}] ^= d{};", i % 5);
-    }
-    out.push_str("    uvec2 t = a[1];\n");
-    for i in 0..24 {
-        let j = PILN[i];
-        let _ = writeln!(out, "    {{ uvec2 b = a[{j}]; a[{j}] = {}; t = b; }}", rot64("t", ROTC[i]));
-    }
-    for j in (0..25).step_by(5) {
-        let _ = writeln!(out, "    {{ uvec2 b0=a[{}],b1=a[{}],b2=a[{}],b3=a[{}],b4=a[{}];", j, j + 1, j + 2, j + 3, j + 4);
-        let _ = writeln!(out, "      a[{}]^=~b1&b2; a[{}]^=~b2&b3; a[{}]^=~b3&b4; a[{}]^=~b4&b0; a[{}]^=~b0&b1; }}", j, j + 1, j + 2, j + 3, j + 4);
-    }
-    out.push_str("    a[0] ^= RC1600[r];\n  }\n}\n");
+    out.push_str("}\n");
 }
 
 fn merge_stmt(dst: u8, x: &str, r: u32) -> String {
@@ -179,7 +196,7 @@ pub fn search_shader(p: &Program, sp: &SearchParams) -> String {
     let mut s = String::with_capacity(64 * 1024);
     let _ = writeln!(s, "#version 450\n// KawPoW search kernel, period {} (generated, subgroup_shuffle={})", p.period, sp.subgroup_shuffle);
     if sp.subgroup_shuffle {
-        s.push_str("#extension GL_KHR_shader_subgroup_shuffle : require\n");
+        s.push_str("#extension GL_KHR_shader_subgroup_shuffle : require\n#extension GL_KHR_shader_subgroup_shuffle_relative : require\n");
     }
     let _ = writeln!(s, "layout(local_size_x = {}) in;", sp.local_size);
     s.push_str("layout(std430, set=0, binding=0) buffer Out { uint count; uint data[]; } outb;\n");
@@ -188,7 +205,8 @@ pub fn search_shader(p: &Program, sp: &SearchParams) -> String {
     }
     s.push_str("layout(push_constant) uniform PC { uint hh[8]; uint nonce_lo; uint nonce_hi; uint t0; uint t1; } pc;\n");
     if sp.subgroup_shuffle {
-        let _ = writeln!(s, "shared uint sh_cdag[{}];\nshared uint sh_lr[{}];", CDAG_WORDS, sp.local_size);
+        // Exact 16,384 bytes (16.000 KiB) shared memory per workgroup: unlocks 3 WGs/SM on 48 KiB NVIDIA SMs (+50% occupancy) and 4 WGs/CU on 64 KiB AMD RDNA CUs (+33% occupancy).
+        let _ = writeln!(s, "shared uint sh_cdag[{}];", CDAG_WORDS);
     } else {
         let _ = writeln!(s, "shared uint sh_cdag[{}];\nshared uint sh_m0[2][{}];\nshared uint sh_lr[{}];", CDAG_WORDS, hpg, sp.local_size);
     }
@@ -240,8 +258,17 @@ uint bswap(uint x) { return ((x & 0xffu) << 24) | ((x & 0xff00u) << 8) | ((x >> 
     for i in 0..32 {
         let _ = writeln!(s, "  lr = fnv1a(lr, m{});", i);
     }
-    s.push_str("  sh_lr[lid] = lr;\n  memoryBarrierShared(); barrier();\n  if (lane == 0u) {\n    uint base = hid * 16u;\n    uint fin[25];\n    uint res[8];\n    for (int i = 0; i < 8; i++) fin[i] = st[i];\n");
-    s.push_str("    for (uint i = 0u; i < 8u; i++) { res[i] = fnv1a(fnv1a(0x811c9dc5u, sh_lr[base + i]), sh_lr[base + i + 8u]); fin[8u + i] = res[i]; }\n");
+    if sp.subgroup_shuffle {
+        // Subgroup-convergent final reduction across the 16-lane hash group (zero shared memory, zero post-loop barrier).
+        s.push_str("  uint sgb = gl_SubgroupInvocationID & ~15u;\n  uint lr_pair = fnv1a(fnv1a(0x811c9dc5u, lr), subgroupShuffleXor(lr, 8u));\n  uint res[8];\n");
+        for i in 0..8 {
+            let _ = writeln!(s, "  res[{i}] = subgroupShuffle(lr_pair, sgb + {i}u);");
+        }
+        s.push_str("  if (lane == 0u) {\n    uint fin[25];\n    for (int i = 0; i < 8; i++) fin[i] = st[i];\n    for (uint i = 0u; i < 8u; i++) fin[8u + i] = res[i];\n");
+    } else {
+        s.push_str("  sh_lr[lid] = lr;\n  memoryBarrierShared(); barrier();\n  if (lane == 0u) {\n    uint base = hid * 16u;\n    uint fin[25];\n    uint res[8];\n    for (int i = 0; i < 8; i++) fin[i] = st[i];\n");
+        s.push_str("    for (uint i = 0u; i < 8u; i++) { res[i] = fnv1a(fnv1a(0x811c9dc5u, sh_lr[base + i]), sh_lr[base + i + 8u]); fin[8u + i] = res[i]; }\n");
+    }
     for i in 16..25 {
         let _ = writeln!(s, "    fin[{}] = {}u;", i, RAVENCOIN_KAWPOW[i - 16]);
     }

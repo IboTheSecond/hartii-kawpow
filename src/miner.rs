@@ -304,7 +304,7 @@ impl Pre {
         }
         let Some(ctx) = self.ctx.clone() else { return };
         if self.engine.is_none() {
-            let layout = Layout::new(ctx.dataset_bytes);
+            let layout = Layout::for_device(ctx.dataset_bytes, vk.info.max_storage_buffer_range, vk.info.max_alloc_size);
             let r = Engine::new(vk.clone(), layout, opts.local, glslc.to_path_buf(), opts.cache_dir.clone(), opts.opt).and_then(|mut e| e.begin_dag(&ctx.cache, None, 8, 30).map(|_| e));
             match r {
                 Ok(e) => {
@@ -501,7 +501,7 @@ pub fn run(vk: Arc<Vk>, opts: MinerOpts, jobs: Receiver<Job>, emit: &mut dyn FnM
                     }
                 };
                 let cache_s = t0.elapsed().as_secs_f64();
-                let layout = Layout::new(ctx.dataset_bytes);
+                let layout = Layout::for_device(ctx.dataset_bytes, vk.info.max_storage_buffer_range, vk.info.max_alloc_size);
                 let mut engine = Engine::new(vk.clone(), layout, opts.local, glslc.clone(), opts.cache_dir.clone(), opts.opt)?;
                 let mut logf = |s: String| emit(Event::Log(s));
                 let took = engine.build_dag(&ctx.cache, None, &mut logf)?;
