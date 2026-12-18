@@ -104,4 +104,4 @@ Every 7500 donor blocks (about 5.2 days) the DAG changes. Without help the miner
 * `--prebuild on` always tries to allocate the second DAG (an allocation failure falls back as above); `off` disables both.
 * JSON events: `prebuild` (`started`, `cache-ready`, `dag-ready`, `fallback`) and `epoch` (`prebuilt`, `stall_ms`).
 
-See `docs/INTEGRATION.md` for the hartii-hub adapter and the JSON line format.
+See `docs/INTEGRATION.md` for the hartii-hub adapter and the JSON line format, and [docs/BENCHMARK.md](docs/BENCHMARK.md) for the reproducible RTX/RDNA benchmark protocol vs T-Rex / lolMiner.

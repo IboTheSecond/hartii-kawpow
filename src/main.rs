@@ -10,7 +10,7 @@ use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const USAGE: &str = "hartii-kawpow 0.2.0 - KawPoW GPU miner for Quai's SOAP KawPoW lane (Vulkan compute, per-period kernel generation, Granlund-Montgomery constant-divisor pass)
+const USAGE: &str = "hartii-kawpow 0.4.0 - KawPoW GPU miner for Quai's SOAP KawPoW lane (BETA, Vulkan compute, per-period kernel generation, Granlund-Montgomery constant-divisor pass)
 
 USAGE
   hartii-kawpow info                         list the GPU and its limits
@@ -195,16 +195,25 @@ fn cmd_bench(a: &Args) {
     });
     pr(&Event::Log(format!("bench: height {} bits {} for {} s (nothing is sent anywhere)", height, bits, secs)));
     let mut shares = 0u64;
+    let mut last_mhs: f64 = 0.0;
+    let gpu_name = vk.info.name.clone();
+    let mut dag_mb = a.num::<u64>("dag-mb").unwrap_or(0);
     let r = miner::run(vk, opts, rx, &mut |e| {
-        if let Event::Share(_) = e {
-            shares += 1;
+        match e {
+            Event::Share(_) => shares += 1,
+            Event::Dag { bytes, .. } => dag_mb = bytes >> 20,
+            Event::Status(ref s) => last_mhs = s.avg_hashrate / 1e6,
+            _ => {}
         }
         pr(&e);
     }, stop.clone());
     stop.store(true, Ordering::Relaxed);
     let _ = feeder.join();
     match r {
-        Ok(()) => pr(&Event::Log(format!("bench done: {} CPU-validated candidates", shares))),
+        Ok(()) => pr(&Event::Log(format!(
+            "bench summary: gpu=\"{}\" | dag={} MiB | {:.2} MH/s | {} CPU-validated candidates | shares accepted: none yet (offline bench; mainnet proof pending)",
+            gpu_name, dag_mb, last_mhs, shares
+        ))),
         Err(e) => {
             pr(&Event::Error(e));
             std::process::exit(1)
