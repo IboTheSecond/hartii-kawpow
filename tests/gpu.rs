@@ -35,8 +35,16 @@ fn gpu_matches_cpu() {
         dataset_bytes: ctx.dataset_bytes,
         chunk_shift: 22,
     };
-    let mut eng = Engine::new_with_subgroup(vk, layout, 128, glslc, "target/spvcache".into(), true, Some(false))
-        .expect("engine");
+    let mut eng = Engine::new_with_subgroup(
+        vk,
+        layout,
+        128,
+        glslc,
+        "target/spvcache".into(),
+        true,
+        Arc::new(std::sync::atomic::AtomicU8::new(hartii_kawpow::gpu::SUBGROUP_OFF)),
+    )
+    .expect("engine");
     eng.build_dag(&ctx.cache, None, &mut |_| {}).expect("build_dag");
     let k4001 = eng.factory().build(4001).expect("build period 4001");
     let right_prog = Program::generate(4001);

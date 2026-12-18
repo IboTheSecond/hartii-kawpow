@@ -41,7 +41,8 @@ pub fn run_ctx_with_subgroup(
     subgroup_override: Option<bool>,
     log: &mut dyn FnMut(String),
 ) -> Result<(), String> {
-    let mut eng = Engine::new_with_subgroup(vk, layout, local, glslc, "target/spvcache".into(), true, subgroup_override)?;
+    let mode = Arc::new(std::sync::atomic::AtomicU8::new(subgroup_mode_from_opt(subgroup_override)));
+    let mut eng = Engine::new_with_subgroup(vk, layout, local, glslc, "target/spvcache".into(), true, mode)?;
     let mut lf = |s: String| log(s);
     let took = eng.build_dag(&ctx.cache, None, &mut lf)?;
     log(format!(

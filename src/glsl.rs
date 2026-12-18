@@ -216,7 +216,7 @@ pub fn search_shader(p: &Program, sp: &SearchParams) -> String {
             CDAG_WORDS, teams, sp.local_size, sp.local_size, sp.local_size
         );
     }
-    let _ = writeln!(s, "const uint ROWS_MOD = {}u;\nconst uint MAXR = {}u;", modulus, MAX_RESULTS);
+    let _ = writeln!(s, "const uint MAXR = {}u;", MAX_RESULTS);
     s.push_str(&FastMod::new(modulus).emit_glsl("fast_mod_rows"));
     s.push_str(
         "uint fnv1a(uint h, uint d) { return (h ^ d) * 0x01000193u; }\n\
@@ -242,9 +242,12 @@ uint bswap(uint x) { return ((x & 0xffu) << 24) | ((x & 0xff00u) << 8) | ((x >> 
         s.push_str("  }\n  return uvec4(0u);\n}\n");
     }
     s.push_str("void main() {\n  uint lid = gl_LocalInvocationID.x;\n");
-    let _ = writeln!(s, "  uint gid = gl_WorkGroupID.x * {}u + lid;", sp.local_size);
     let _ = writeln!(s, "  for (uint i = lid; i < {}u; i += {}u) {{ uvec4 v = dag0.d[i]; sh_cdag[4u*i] = v.x; sh_cdag[4u*i+1u] = v.y; sh_cdag[4u*i+2u] = v.z; sh_cdag[4u*i+3u] = v.w; }}", CDAG_WORDS / 4, sp.local_size);
-    s.push_str("  uint nlo = pc.nonce_lo + gid; uint nhi = pc.nonce_hi + (nlo < gid ? 1u : 0u);\n  uint st0, st1, st2, st3, st4, st5, st6, st7;\n  {\n    uint st[25];\n    for (int i = 0; i < 8; i++) st[i] = pc.hh[i];\n    st[8] = nlo; st[9] = nhi;\n");
+    let _ = writeln!(
+        s,
+        "  uint st0, st1, st2, st3, st4, st5, st6, st7;\n  {{\n    uint gid = gl_WorkGroupID.x * {}u + lid;\n    uint nlo = pc.nonce_lo + gid; uint nhi = pc.nonce_hi + (nlo < gid ? 1u : 0u);\n    uint st[25];\n    for (int i = 0; i < 8; i++) st[i] = pc.hh[i];\n    st[8] = nlo; st[9] = nhi;",
+        sp.local_size
+    );
     for i in 10..25 {
         let _ = writeln!(s, "    st[{}] = {}u;", i, RAVENCOIN_KAWPOW[i - 10]);
     }
@@ -280,7 +283,11 @@ uint bswap(uint x) { return ((x & 0xffu) << 24) | ((x & 0xff00u) << 8) | ((x >> 
     for i in 16..25 {
         let _ = writeln!(s, "    fin[{}] = {}u;", i, RAVENCOIN_KAWPOW[i - 16]);
     }
-    s.push_str("    keccak_f800(fin);\n    uint d0 = bswap(fin[0]); uint d1 = bswap(fin[1]);\n    if (d0 < pc.t0 || (d0 == pc.t0 && d1 <= pc.t1)) {\n      uint idx = atomicAdd(outb.count, 1u);\n      if (idx < MAXR) {\n        uint o = idx * 10u;\n        outb.data[o] = nlo; outb.data[o + 1u] = nhi;\n        for (uint i = 0u; i < 8u; i++) outb.data[o + 2u + i] = res[i];\n      }\n    }\n  }\n}\n");
+    let _ = writeln!(
+        s,
+        "    keccak_f800(fin);\n    uint d0 = bswap(fin[0]); uint d1 = bswap(fin[1]);\n    if (d0 < pc.t0 || (d0 == pc.t0 && d1 <= pc.t1)) {{\n      uint idx = atomicAdd(outb.count, 1u);\n      if (idx < MAXR) {{\n        uint gid = gl_WorkGroupID.x * {}u + lid;\n        uint nlo = pc.nonce_lo + gid; uint nhi = pc.nonce_hi + (nlo < gid ? 1u : 0u);\n        uint o = idx * 10u;\n        outb.data[o] = nlo; outb.data[o + 1u] = nhi;\n        for (uint i = 0u; i < 8u; i++) outb.data[o + 2u + i] = res[i];\n      }}\n    }}\n  }}\n}}",
+        sp.local_size
+    );
     s
 }
 
@@ -332,4 +339,28 @@ pub fn dag_shader(cache_rows: u32, layout: &Layout, local_size: u32) -> String {
 
 pub fn _unused(_: u32) {
     let _ = ROTC;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_shader_drops_rows_mod_and_recomputes_nlo_nhi() {
+        let layout = Layout::new(64 << 20);
+        let prog = Program::generate(4001);
+        for shuffle in [false, true] {
+            let src = search_shader(&prog, &SearchParams { local_size: 128, layout, subgroup_shuffle: shuffle });
+            assert!(!src.contains("ROWS_MOD"), "unused ROWS_MOD must be removed (shuffle={})", shuffle);
+            let hot_start = src.find("for (uint h = 0u; h < 16u; h++)").expect("hot loop start");
+            let hit_branch = src.find("if (idx < MAXR)").expect("candidate hit branch");
+            let hot = &src[hot_start..hit_branch];
+            assert!(!hot.contains("nlo") && !hot.contains("nhi") && !hot.contains("gid"), "nlo/nhi/gid must not stay live across the 16x64 hot loop (shuffle={})", shuffle);
+            let before = &src[..hot_start];
+            let after = &src[hit_branch..];
+            assert!(before.contains("uint nlo = pc.nonce_lo + gid;") && before.contains("uint nhi = pc.nonce_hi + (nlo < gid ? 1u : 0u);"));
+            assert!(after.contains("uint gid = gl_WorkGroupID.x * 128u + lid;"));
+            assert!(after.contains("uint nlo = pc.nonce_lo + gid;") && after.contains("uint nhi = pc.nonce_hi + (nlo < gid ? 1u : 0u);"));
+        }
+    }
 }

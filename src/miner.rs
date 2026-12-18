@@ -10,7 +10,7 @@ use crate::kawpow::{digest_leq, hash_program, to_hex, LightDag, Program, PERIOD_
 use crate::vk::Vk;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -27,6 +27,7 @@ pub struct Job {
     /// extranonce prefix: the top `en_bits` bits of every nonce
     pub en_value: u64,
     pub en_bits: u32,
+    pub session_gen: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -36,6 +37,20 @@ pub struct ShareEv {
     pub mix: [u8; 32],
     pub digest: [u8; 32],
     pub stale: bool,
+    pub session_gen: u64,
+}
+
+/// Returns `Some(reason)` if a validated share must be dropped before submission.
+pub fn should_drop_share(paused: bool, current_gen: u64, share: &ShareEv) -> Option<&'static str> {
+    if paused {
+        Some("mining paused")
+    } else if share.session_gen != current_gen {
+        Some("stale session")
+    } else if share.stale {
+        Some("stale job")
+    } else {
+        None
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -46,6 +61,7 @@ pub struct Status {
     pub mining_s: f64,
     pub hashes: u64,
     pub shares_found: u64,
+    pub shares_stale: u64,
     pub gpu_invalid: u64,
     pub dropped_results: u64,
     pub height: u64,
@@ -84,8 +100,8 @@ impl Event {
             Event::Prebuild { epoch, plan, state } => format!("{{\"type\":\"prebuild\",\"epoch\":{},\"plan\":{},\"state\":{}}}", epoch, escape(plan), escape(state)),
             Event::Epoch { epoch, prebuilt, stall_ms } => format!("{{\"type\":\"epoch\",\"epoch\":{},\"prebuilt\":{},\"stall_ms\":{}}}", epoch, prebuilt, stall_ms),
             Event::Status(s) => format!(
-                "{{\"type\":\"status\",\"hashrate_hs\":{:.0},\"steady_hashrate_hs\":{:.0},\"avg_hashrate_hs\":{:.0},\"mining_s\":{:.1},\"hashes\":{},\"shares_found\":{},\"gpu_invalid\":{},\"dropped_results\":{},\"height\":{},\"period\":{},\"epoch\":{},\"batch\":{},\"uptime_s\":{:.0},\"kernel_stalls\":{}}}",
-                s.hashrate, s.steady_hashrate, s.avg_hashrate, s.mining_s, s.hashes, s.shares_found, s.gpu_invalid, s.dropped_results, s.height, s.period, s.epoch, s.batch, s.uptime_s, s.kernel_stalls
+                "{{\"type\":\"status\",\"hashrate_hs\":{:.0},\"steady_hashrate_hs\":{:.0},\"avg_hashrate_hs\":{:.0},\"mining_s\":{:.1},\"hashes\":{},\"shares_found\":{},\"shares_stale\":{},\"gpu_invalid\":{},\"dropped_results\":{},\"height\":{},\"period\":{},\"epoch\":{},\"batch\":{},\"uptime_s\":{:.0},\"kernel_stalls\":{}}}",
+                s.hashrate, s.steady_hashrate, s.avg_hashrate, s.mining_s, s.hashes, s.shares_found, s.shares_stale, s.gpu_invalid, s.dropped_results, s.height, s.period, s.epoch, s.batch, s.uptime_s, s.kernel_stalls
             ),
         }
     }
@@ -130,7 +146,7 @@ pub struct MinerOpts {
     pub mine_seconds: Option<f64>,
     /// Run a fast 1-nonce GPU-vs-CPU known-answer self-check when activating a newly compiled period kernel.
     pub verify_kernels: bool,
-    pub subgroup_override: Option<bool>,
+    pub subgroup_mode: Arc<AtomicU8>,
     pub pause_mining: Arc<AtomicBool>,
     pub on_heartbeat: Option<Arc<dyn Fn() + Send + Sync>>,
     /// nonce counter start (random if None)
@@ -159,7 +175,7 @@ impl Default for MinerOpts {
             max_seconds: None,
             mine_seconds: None,
             verify_kernels: true,
-            subgroup_override: None,
+            subgroup_mode: Arc::new(AtomicU8::new(SUBGROUP_AUTO)),
             pause_mining: Arc::new(AtomicBool::new(false)),
             on_heartbeat: None,
             nonce_seed: None,
@@ -215,8 +231,21 @@ impl Kernels {
         let r2 = ready.clone();
         let thread = std::thread::spawn(move || {
             while let Ok(p) = rx.recv() {
-                let k = f.build(p);
-                r2.lock().unwrap().insert(p, k);
+                let mut k = f.build(p);
+                loop {
+                    let mut g = r2.lock().unwrap();
+                    let stale = matches!(&k, Ok(kern) if kern.subgroup_shuffle && !f.effective_subgroup_shuffle());
+                    if stale {
+                        if let Ok(kern) = k {
+                            drop(g);
+                            f.destroy(&kern);
+                            k = f.build(p);
+                            continue;
+                        }
+                    }
+                    g.insert(p, k);
+                    break;
+                }
             }
         });
         Kernels { factory, ready, requested: HashSet::new(), tx: Some(tx), thread: Some(thread), ahead }
@@ -236,6 +265,9 @@ impl Kernels {
             None => None,
         }
     }
+    fn get(&self, period: u64) -> Option<Kernel> {
+        self.ready.lock().unwrap().get(&period).and_then(|r| r.as_ref().ok()).copied()
+    }
     fn with<R>(&self, period: u64, f: impl FnOnce(&Kernel) -> R) -> Option<R> {
         self.ready.lock().unwrap().get(&period).and_then(|r| r.as_ref().ok()).map(f)
     }
@@ -245,17 +277,38 @@ impl Kernels {
             self.factory.destroy(&old);
         }
     }
-    fn set_subgroup_override(&mut self, ov: Option<bool>) {
-        self.factory.subgroup_override = ov;
+    fn purge_shuffle(&mut self, in_use: &[u64]) {
+        let mut g = self.ready.lock().unwrap();
+        let stale: Vec<u64> = g
+            .iter()
+            .filter(|(p, res)| !in_use.contains(p) && matches!(res, Ok(k) if k.subgroup_shuffle))
+            .map(|(p, _)| *p)
+            .collect();
+        for p in stale {
+            if let Some(Ok(k)) = g.remove(&p) {
+                self.factory.destroy(&k);
+            }
+            self.requested.remove(&p);
+            self.ahead.lock().unwrap().remove(&p);
+        }
     }
     fn gc(&mut self, keep_from: u64, keep_to: u64, in_use: &[u64]) {
+        let shuffle_on = self.factory.effective_subgroup_shuffle();
         let mut g = self.ready.lock().unwrap();
-        let old: Vec<u64> = g.keys().cloned().filter(|p| (*p < keep_from || *p > keep_to) && !in_use.contains(p)).collect();
+        let old: Vec<u64> = g
+            .iter()
+            .filter(|(p, res)| {
+                !in_use.contains(p)
+                    && (**p < keep_from || **p > keep_to || (!shuffle_on && matches!(res, Ok(k) if k.subgroup_shuffle)))
+            })
+            .map(|(p, _)| *p)
+            .collect();
         for p in old {
             if let Some(Ok(k)) = g.remove(&p) {
                 self.factory.destroy(&k);
             }
             self.requested.remove(&p);
+            self.ahead.lock().unwrap().remove(&p);
         }
     }
     fn shutdown(&mut self) {
@@ -347,7 +400,7 @@ impl Pre {
         let Some(ctx) = self.ctx.clone() else { return };
         if self.engine.is_none() {
             let layout = Layout::for_device(ctx.dataset_bytes, vk.info.max_storage_buffer_range, vk.info.max_alloc_size);
-            let r = Engine::new_with_subgroup(vk.clone(), layout, opts.local, glslc.to_path_buf(), opts.cache_dir.clone(), opts.opt, opts.subgroup_override)
+            let r = Engine::new_with_subgroup(vk.clone(), layout, opts.local, glslc.to_path_buf(), opts.cache_dir.clone(), opts.opt, opts.subgroup_mode.clone())
                 .and_then(|mut e| e.begin_dag(&ctx.cache, None, 8, 30).map(|_| e));
             match r {
                 Ok(e) => {
@@ -390,6 +443,9 @@ impl Pre {
                 }
             }
             Err(e) => {
+                if let Some(mut k) = self.kernels.take() {
+                    k.shutdown();
+                }
                 if let Some(mut e2) = self.engine.take() {
                     e2.free_dag();
                 }
@@ -413,8 +469,11 @@ fn process(es: &EpochState, jctx: &JobCtx, cur: &Option<Arc<JobCtx>>, cands: Vec
             continue;
         }
         st.shares_found += 1;
-        let stale = cur.as_ref().map(|c| c.job.id != jctx.job.id).unwrap_or(true);
-        emit(Event::Share(ShareEv { job_id: jctx.job.id.clone(), nonce: c.nonce, mix: h.mix, digest: h.digest, stale }));
+        let stale = cur.as_ref().map(|c| c.job.id != jctx.job.id || c.job.session_gen != jctx.job.session_gen).unwrap_or(true);
+        if stale {
+            st.shares_stale += 1;
+        }
+        emit(Event::Share(ShareEv { job_id: jctx.job.id.clone(), nonce: c.nonce, mix: h.mix, digest: h.digest, stale, session_gen: jctx.job.session_gen }));
     }
 }
 
@@ -676,7 +735,7 @@ pub fn run(vk: Arc<Vk>, opts: MinerOpts, jobs: Receiver<Job>, emit: &mut dyn FnM
                 };
                 let cache_s = t0.elapsed().as_secs_f64();
                 let layout = Layout::for_device(ctx.dataset_bytes, vk.info.max_storage_buffer_range, vk.info.max_alloc_size);
-                let mut engine = Engine::new_with_subgroup(vk.clone(), layout, opts.local, glslc.clone(), opts.cache_dir.clone(), opts.opt, opts.subgroup_override)?;
+                let mut engine = Engine::new_with_subgroup(vk.clone(), layout, opts.local, glslc.clone(), opts.cache_dir.clone(), opts.opt, opts.subgroup_mode.clone())?;
                 // Start compiling the first search kernel in the background concurrently with the GPU DAG build.
                 let mut kernels = Kernels::new(engine.factory());
                 kernels.request(jc.period, false);
@@ -786,21 +845,45 @@ pub fn run(vk: Arc<Vk>, opts: MinerOpts, jobs: Receiver<Job>, emit: &mut dyn FnM
 
         // Fast 1-nonce GPU-vs-CPU known-answer self-check once per newly activated period kernel (slot `s` is now idle).
         if opts.verify_kernels && verified_periods.insert(period) {
-            let kat_res = es
-                .kernels
-                .with(period, |k| (k.subgroup_shuffle, es.engine.verify_kernel_kat(s, k, &jc.prog, &es.ctx)))
-                .unwrap();
-            match kat_res {
+            let k_copy = es.kernels.get(period).unwrap();
+            let kat_res = es.engine.verify_kernel_kat(s, &k_copy, &jc.prog, &es.ctx);
+            match (k_copy.subgroup_shuffle, kat_res) {
                 (_, Ok(_)) => {}
-                (true, Err(e)) if opts.subgroup_override.is_none() => {
+                (true, Err(e)) if opts.subgroup_mode.load(Ordering::SeqCst) == SUBGROUP_AUTO => {
                     emit(Event::Error(format!(
                         "{}; falling back to shared-memory search kernel",
                         e
                     )));
+                    let fallback_shared = shared_mem_needed(opts.local, false);
+                    if vk.info.max_compute_shared < fallback_shared {
+                        return Err(format!(
+                            "{}; cannot fall back to shared-memory kernel ({} B shared memory needed, device limit {} B)",
+                            e, fallback_shared, vk.info.max_compute_shared
+                        ));
+                    }
                     let fallback_k = es.engine.factory().build_with_shuffle(period, false)?;
                     es.engine.verify_kernel_kat(s, &fallback_k, &jc.prog, &es.ctx)?;
-                    es.kernels.set_subgroup_override(Some(false));
+                    opts.subgroup_mode.store(SUBGROUP_OFF, Ordering::SeqCst);
                     es.kernels.replace_kernel(period, fallback_k);
+                    let in_use: Vec<u64> = (0..2)
+                        .filter(|sl| es.engine.slot_in_flight(*sl))
+                        .map(|sl| es.engine.slot_period(sl))
+                        .collect();
+                    es.kernels.purge_shuffle(&in_use);
+                    for a in 1..=opts.prefetch {
+                        es.kernels.request(period + a, true);
+                    }
+                    if let Some(p) = pre.as_mut() {
+                        if let Some(pk) = p.kernels.as_mut() {
+                            pk.purge_shuffle(&[]);
+                            pk.request(p.first_period, true);
+                            pk.request(p.first_period + 1, true);
+                            p.kernel_reported = false;
+                        }
+                    }
+                    emit(Event::Log(
+                        "shared-memory fallback kernel verified; subgroup shuffle disabled".into(),
+                    ));
                 }
                 (_, Err(e)) => return Err(e),
             }
@@ -819,7 +902,8 @@ pub fn run(vk: Arc<Vk>, opts: MinerOpts, jobs: Receiver<Job>, emit: &mut dyn FnM
         let (nonce, n, next_counter) = next_nonce_range(counter, jc.job.en_value, jc.job.en_bits, batch, hpg);
         counter = next_counter;
         let sj = SearchJob { header_words: header_words(&jc.job.header_hash), t0: target_words(&jc.job.target).0, t1: target_words(&jc.job.target).1 };
-        let sub = es.kernels.with(period, |k| es.engine.submit(s, k, &sj, nonce, n, tag_counter)).unwrap();
+        let k_submit = es.kernels.get(period).unwrap();
+        let sub = es.engine.submit(s, &k_submit, &sj, nonce, n, tag_counter);
         sub?;
         st.batch = n;
 
@@ -935,5 +1019,17 @@ mod tests {
             assert_eq!(hi_prefix, prefix_val);
             assert_eq!(end_prefix, prefix_val, "batch crossed extranonce prefix for en_bits={}", en_bits);
         }
+    }
+
+    #[test]
+    fn stale_share_filtering_and_status_stale_json() {
+        let fresh = ShareEv { job_id: "j1".into(), nonce: 1, mix: [0; 32], digest: [0; 32], stale: false, session_gen: 3 };
+        assert_eq!(should_drop_share(false, 3, &fresh), None);
+        assert_eq!(should_drop_share(true, 3, &fresh), Some("mining paused"));
+        assert_eq!(should_drop_share(false, 4, &fresh), Some("stale session"));
+        let stale_job = ShareEv { stale: true, ..fresh };
+        assert_eq!(should_drop_share(false, 3, &stale_job), Some("stale job"));
+        let ev = Event::Status(Status { shares_stale: 5, ..Status::default() });
+        assert!(ev.json().contains("\"shares_stale\":5"));
     }
 }

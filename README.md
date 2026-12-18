@@ -1,4 +1,4 @@
-# hartii-kawpow 0.5.0 (BETA)
+# hartii-kawpow 0.6.0 (BETA)
 
 > **Beta.** Verified bit-exact against `go-quai`'s KawPoW consensus code and 15 real Ravencoin mainnet blocks, with both GPU
 > kernel paths (shared-memory and subgroup-shuffle) verified bit-exact against the CPU reference on hardware, and 88/88 shares
@@ -24,7 +24,7 @@ mining loop swaps the pipeline handle and runs a fast 1-nonce GPU-vs-CPU known-a
 | GPU DAG generation (Vulkan compute) | **verified** vs CPU: 32 MiB DAG in 8 chunks (every chunk border), and the **real epoch-622 cache** with 1100 MiB DAG in the 3 x 512 MiB multi-chunk layout |
 | GPU search kernel (one-nonce-per-lane, shared-memory & subgroup-shuffle) | **verified** vs CPU on Intel Iris Xe for periods 4001 & 4002: BOTH the shared-memory kernel and the barrier-free `subgroupShuffle` / `subgroupShuffleXor` kernel (Vulkan 1.3 `subgroupSizeControl` `requiredSubgroupSize=16`) match the CPU candidate sets and mix hashes across 32-bit nonce carry and 32-result cap |
 | Runtime kernel verification & CPU share gate | every newly compiled period kernel runs a 1-nonce GPU-vs-CPU known-answer check in `mine` mode (falling back to shared-memory if subgroup shuffle ever mismatches), and every GPU share candidate is re-hashed on the CPU before submission (`gpu_invalid` mismatches are never submitted) |
-| Stratum failover, keepalive & parser hardening (`v0.5.0`) | **verified**: TCP connect/read/write + job-silence watchdogs trigger multi-pool failover promptly, periodic `eth_submitHashrate` keepalives prevent `go-quai` (10m) / `hartii-miner` (15m) idle drops, 64 KiB line cap + 32-level JSON depth cap, `seed_hash` / height validation before freeing a live DAG, terminal control-char sanitization, GPU pause when disconnected, and real health on `/health` (503 when disconnected/stale) |
+| Stratum failover, keepalive & parser hardening (`v0.5.0`–`v0.6.0`) | **verified**: TCP connect/read/write + job-silence watchdogs trigger multi-pool failover promptly, periodic `eth_submitHashrate` keepalives prevent `go-quai` (10m) / `hartii-miner` (15m) idle drops, 64 KiB line cap + 32-level JSON depth cap, `seed_hash` / height validation before freeing a live DAG, `session_gen` stale-share isolation + header/pending clearing across reconnects, FIFO-capped pending RPC map, strict `extranonce` validation, immediate socket shutdown on write errors, terminal control-char sanitization, GPU pause when disconnected, and real health on `/health` (503 when disconnected, stale, or `gpu_invalid > 0`) |
 | Full current-epoch DAG (5.86 GiB) on this machine's Iris Xe | **not run** (only ~4 GiB RAM free on the 16 GiB shared dev host). `DEVICE_LOCAL` VRAM heap sizing, layout selection, and generator are tested |
 | Real Quai mainnet workshare found and accepted on RTX / RDNA | **not done yet** (physical discrete GPU benchmark & mainnet proof pending; see `docs/BENCHMARK.md`) |
 

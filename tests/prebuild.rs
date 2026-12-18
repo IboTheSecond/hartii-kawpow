@@ -45,7 +45,7 @@ fn run_scenario(vk: Arc<Vk>, heap_override: Option<u64>) -> (Log, f64) {
     }
     let mut target = [0u8; 32];
     target[2] = 0x40; // about one candidate per 2^10 hashes
-    let mk = move |h: u64| Job { id: format!("h{}", h), header_hash: hh, seed_hash: None, target, height: h, clean: true, en_value: 0, en_bits: 0 };
+    let mk = move |h: u64| Job { id: format!("h{}", h), header_hash: hh, seed_hash: None, target, height: h, clean: true, en_value: 0, en_bits: 0, session_gen: 0 };
     // epoch 5 = heights 600..719; the pre-build window (last 25 %) starts at 690. Start in the window.
     tx.send(mk(690)).unwrap();
     let (log2, stop2) = (log.clone(), stop.clone());

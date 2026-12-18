@@ -1,6 +1,6 @@
 # hartii-kawpow — Honest Benchmark Protocol (RTX / RDNA)
 
-`hartii-kawpow` (`0.5.0`) is **beta** until measured on a real discrete GPU (>= 8 GiB `DEVICE_LOCAL` VRAM) at the live full-epoch DAG (~5.86 GiB+) and compared side-by-side against established KawPoW miners (`T-Rex`, `lolMiner`, `TeamRedMiner`).
+`hartii-kawpow` (`0.6.0`) is **beta** until measured on a real discrete GPU (>= 8 GiB `DEVICE_LOCAL` VRAM) at the live full-epoch DAG (~5.86 GiB+) and compared side-by-side against established KawPoW miners (`T-Rex`, `lolMiner`, `TeamRedMiner`).
 
 > **Do not optimize kernels blind.** Collect real numbers on physical hardware first.
 
@@ -49,7 +49,7 @@ t-rex -a kawpow -o stratum+tcp://127.0.0.1:3335 -u <your-quai-address>.bench -p 
 # lolMiner baseline (NVIDIA / AMD)
 lolMiner --algo KAWPOW --pool 127.0.0.1:3335 --user <your-quai-address>.bench
 
-# hartii-kawpow 0.5.0 (beta; sends eth_submitHashrate keepalives, never submits shares in --dry-run)
+# hartii-kawpow 0.6.0 (beta; sends eth_submitHashrate keepalives, never submits shares in --dry-run)
 target\release\hartii-kawpow.exe mine --pool stratum+tcp://127.0.0.1:3335 --user <your-quai-address>.bench --dry-run
 ```
 

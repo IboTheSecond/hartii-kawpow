@@ -19,6 +19,7 @@ pub struct HttpState {
     pub failovers: u64,
     pub accepted: u64,
     pub rejected: u64,
+    pub shares_stale: u64,
     pub dups_dropped: u64,
     pub subgroup_shuffle: bool,
     pub status: Status,
@@ -46,6 +47,9 @@ impl HttpState {
                 return (false, "miner_stalled");
             }
         }
+        if self.status.gpu_invalid > 0 {
+            return (false, "gpu_invalid");
+        }
         (true, "ok")
     }
 
@@ -57,13 +61,14 @@ impl HttpState {
             None => "null".into(),
         };
         let s = &self.status;
+        let stale = self.shares_stale.max(s.shares_stale);
         format!(
             concat!(
                 "{{\"version\":{},\"engine\":\"rust-vulkan-kawpow\",\"subgroup_shuffle\":{},\"pool\":{},",
                 "\"connected\":{},\"mining_paused\":{},\"miner_alive\":{},\"healthy\":{},\"health_reason\":{},",
                 "\"last_job_age_s\":{},\"failovers\":{},",
                 "\"hashrate_hs\":{:.0},\"steady_hashrate_hs\":{:.0},\"avg_hashrate_hs\":{:.0},\"hashes\":{},",
-                "\"shares_found\":{},\"accepted\":{},\"rejected\":{},\"dups_dropped\":{},\"gpu_invalid\":{},\"dropped_results\":{},",
+                "\"shares_found\":{},\"shares_stale\":{},\"accepted\":{},\"rejected\":{},\"dups_dropped\":{},\"gpu_invalid\":{},\"dropped_results\":{},",
                 "\"height\":{},\"period\":{},\"epoch\":{},\"batch\":{},",
                 "\"uptime_s\":{:.0},\"kernel_stalls\":{}}}\n"
             ),
@@ -82,6 +87,7 @@ impl HttpState {
             s.avg_hashrate,
             s.hashes,
             s.shares_found,
+            stale,
             self.accepted,
             self.rejected,
             self.dups_dropped,
@@ -97,9 +103,11 @@ impl HttpState {
     }
 
     pub fn to_prometheus(&self) -> String {
-        let (healthy, _) = self.check_health(std::time::Instant::now());
+        let now = std::time::Instant::now();
+        let (healthy, _) = self.check_health(now);
         let s = &self.status;
-        format!(
+        let stale = self.shares_stale.max(s.shares_stale);
+        let mut out = format!(
             concat!(
                 "# TYPE hartii_kawpow_hashrate_hs gauge\nhartii_kawpow_hashrate_hs {:.0}\n",
                 "# TYPE hartii_kawpow_steady_hashrate_hs gauge\nhartii_kawpow_steady_hashrate_hs {:.0}\n",
@@ -113,10 +121,14 @@ impl HttpState {
                 "hartii_kawpow_shares_total{{result=\"found\"}} {}\n",
                 "hartii_kawpow_shares_total{{result=\"accepted\"}} {}\n",
                 "hartii_kawpow_shares_total{{result=\"rejected\"}} {}\n",
+                "hartii_kawpow_shares_total{{result=\"stale\"}} {}\n",
                 "hartii_kawpow_shares_total{{result=\"duplicate_dropped\"}} {}\n",
                 "hartii_kawpow_shares_total{{result=\"gpu_invalid\"}} {}\n",
+                "# TYPE hartii_kawpow_dropped_results_total counter\nhartii_kawpow_dropped_results_total {}\n",
+                "# TYPE hartii_kawpow_height gauge\nhartii_kawpow_height {}\n",
                 "# TYPE hartii_kawpow_epoch gauge\nhartii_kawpow_epoch {}\n",
                 "# TYPE hartii_kawpow_period gauge\nhartii_kawpow_period {}\n",
+                "# TYPE hartii_kawpow_batch gauge\nhartii_kawpow_batch {}\n",
                 "# TYPE hartii_kawpow_kernel_stalls_total counter\nhartii_kawpow_kernel_stalls_total {}\n",
                 "# TYPE hartii_kawpow_uptime_seconds gauge\nhartii_kawpow_uptime_seconds {:.0}\n"
             ),
@@ -131,14 +143,36 @@ impl HttpState {
             s.shares_found,
             self.accepted,
             self.rejected,
+            stale,
             self.dups_dropped,
             s.gpu_invalid,
+            s.dropped_results,
+            s.height,
             s.epoch,
             s.period,
+            s.batch,
             s.kernel_stalls,
             s.uptime_s
-        )
+        );
+        if let Some(t) = self.last_job_at {
+            let age_s = now.saturating_duration_since(t).as_secs();
+            out.push_str(&format!(
+                "# TYPE hartii_kawpow_last_job_age_s gauge\nhartii_kawpow_last_job_age_s {}\n",
+                age_s
+            ));
+        }
+        out
     }
+}
+
+fn route_path(first: &str) -> Option<&str> {
+    let mut parts = first.split_whitespace();
+    let method = parts.next()?;
+    let target = parts.next()?;
+    if method != "GET" {
+        return None;
+    }
+    Some(target.split_once('?').map(|(p, _)| p).unwrap_or(target))
 }
 
 fn is_allowed_host(req: &str) -> bool {
@@ -183,26 +217,30 @@ pub fn spawn_bound(port: u16, state: Arc<Mutex<HttpState>>) -> Result<u16, Strin
             let n = stream.read(&mut buf).unwrap_or(0);
             let req = std::str::from_utf8(&buf[..n]).unwrap_or("");
             let first = req.lines().next().unwrap_or("");
+            let route = route_path(first);
             let (status, ctype, body) = if !is_allowed_host(req) {
                 ("403 Forbidden", "application/json", "{\"error\":\"forbidden host\"}\n".into())
-            } else if first.starts_with("GET /metrics ") {
+            } else if route == Some("/metrics") {
                 let body = state.lock().map(|g| g.to_prometheus()).unwrap_or_default();
                 ("200 OK", "text/plain; version=0.0.4", body)
-            } else if first.starts_with("GET /health ") {
-                let (ok, reason) = state
+            } else if route == Some("/health") {
+                let (ok, reason, gpu_invalid) = state
                     .lock()
-                    .map(|g| g.check_health(std::time::Instant::now()))
-                    .unwrap_or((false, "state_poisoned"));
+                    .map(|g| {
+                        let (ok, reason) = g.check_health(std::time::Instant::now());
+                        (ok, reason, g.status.gpu_invalid)
+                    })
+                    .unwrap_or((false, "state_poisoned", 0));
                 if ok {
-                    ("200 OK", "application/json", "{\"healthy\":true,\"reason\":\"ok\"}\n".into())
+                    ("200 OK", "application/json", "{\"healthy\":true,\"reason\":\"ok\",\"gpu_invalid\":0}\n".into())
                 } else {
                     (
                         "503 Service Unavailable",
                         "application/json",
-                        format!("{{\"healthy\":false,\"reason\":{}}}\n", escape(reason)),
+                        format!("{{\"healthy\":false,\"reason\":{},\"gpu_invalid\":{}}}\n", escape(reason), gpu_invalid),
                     )
                 }
-            } else if first.starts_with("GET /status ") || first.starts_with("GET /api/status ") || first.starts_with("GET / ") {
+            } else if matches!(route, Some("/status") | Some("/api/status") | Some("/")) {
                 let body = state.lock().map(|g| g.to_json()).unwrap_or_else(|_| "{}\n".into());
                 ("200 OK", "application/json", body)
             } else {
@@ -231,7 +269,7 @@ mod tests {
     fn http_state_json_is_well_formed() {
         let now = Instant::now();
         let st = HttpState {
-            version: "0.5.0",
+            version: "0.6.0",
             pool: "127.0.0.1:3335".into(),
             connected: true,
             mining_paused: false,
@@ -243,15 +281,17 @@ mod tests {
             failovers: 0,
             accepted: 2,
             rejected: 0,
+            shares_stale: 3,
             dups_dropped: 0,
             subgroup_shuffle: true,
             status: Status {
                 hashrate: 24_500_000.0,
                 avg_hashrate: 24_100_000.0,
                 hashes: 1_000_000,
-                shares_found: 2,
+                shares_found: 5,
+                shares_stale: 3,
                 gpu_invalid: 0,
-                dropped_results: 0,
+                dropped_results: 7,
                 height: 4669902,
                 period: 1556634,
                 epoch: 622,
@@ -262,15 +302,21 @@ mod tests {
             },
         };
         let j = st.to_json();
-        assert!(j.contains("\"version\":\"0.5.0\""));
+        assert!(j.contains("\"version\":\"0.6.0\""));
         assert!(j.contains("\"subgroup_shuffle\":true"));
         assert!(j.contains("\"hashrate_hs\":24500000"));
         assert!(j.contains("\"epoch\":622"));
+        assert!(j.contains("\"shares_stale\":3"));
         assert!(j.contains("\"connected\":true"), "status JSON must report connected state: {}", j);
         assert!(j.contains("\"healthy\":true"), "status JSON must report healthy state: {}", j);
         let p = st.to_prometheus();
         assert!(p.contains("hartii_kawpow_hashrate_hs 24500000"));
         assert!(p.contains("hartii_kawpow_shares_total{result=\"accepted\"} 2"));
+        assert!(p.contains("hartii_kawpow_shares_total{result=\"stale\"} 3"));
+        assert!(p.contains("hartii_kawpow_dropped_results_total 7"));
+        assert!(p.contains("hartii_kawpow_height 4669902"));
+        assert!(p.contains("hartii_kawpow_batch 65536"));
+        assert!(p.contains("hartii_kawpow_last_job_age_s "));
         assert!(p.contains("hartii_kawpow_pool_connected 1"));
     }
 
@@ -278,7 +324,7 @@ mod tests {
     fn health_endpoint_reflects_connection_and_guards_host() {
         let now = Instant::now();
         let state = Arc::new(Mutex::new(HttpState {
-            version: "0.5.0",
+            version: "0.6.0",
             pool: "127.0.0.1:3335".into(),
             connected: false,
             mining_paused: true,
@@ -311,8 +357,19 @@ mod tests {
             g.last_job_at = Some(Instant::now());
             g.last_miner_tick = Some(Instant::now());
         }
-        let r_ok = get("/health", &format!("127.0.0.1:{}", port));
+        let host = format!("127.0.0.1:{}", port);
+        let r_ok = get("/health?probe=1", &host);
         assert!(r_ok.starts_with("HTTP/1.1 200"), "connected+fresh /health must return 200, got: {}", r_ok);
+        assert!(get("/status?x=1", &host).starts_with("HTTP/1.1 200"));
+        assert!(get("/api/status?foo=bar", &host).starts_with("HTTP/1.1 200"));
+        assert!(get("/?a=b", &host).starts_with("HTTP/1.1 200"));
+        assert!(get("/metrics?format=prom", &host).starts_with("HTTP/1.1 200"));
+        assert!(get("/status2?x=1", &host).starts_with("HTTP/1.1 404"));
+
+        state.lock().unwrap().status.gpu_invalid = 2;
+        let r_inv = get("/health", &host);
+        assert!(r_inv.starts_with("HTTP/1.1 503"), "gpu_invalid > 0 must return 503, got: {}", r_inv);
+        assert!(r_inv.contains("\"reason\":\"gpu_invalid\"") && r_inv.contains("\"gpu_invalid\":2"), "unexpected /health body: {}", r_inv);
 
         let r_evil = get("/status", "evil.attacker.example");
         assert!(r_evil.starts_with("HTTP/1.1 403"), "DNS rebinding foreign Host must be rejected with 403, got: {}", r_evil);

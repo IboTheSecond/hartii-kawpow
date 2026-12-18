@@ -1,3 +1,4 @@
+use hartii_kawpow::gpu;
 use hartii_kawpow::json::sanitize_terminal;
 use hartii_kawpow::kawpow::to_hex;
 use hartii_kawpow::miner::{self, Event, Job, MinerOpts, Synth};
@@ -5,12 +6,12 @@ use hartii_kawpow::stratum;
 use hartii_kawpow::vk::Vk;
 use std::collections::HashMap;
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "hartii-kawpow 0.5.0 - KawPoW GPU miner for Quai's SOAP KawPoW lane (BETA, Vulkan compute, per-period kernel generation, Granlund-Montgomery constant-divisor pass)
+const USAGE: &str = "hartii-kawpow 0.6.0 - KawPoW GPU miner for Quai's SOAP KawPoW lane (BETA, Vulkan compute, per-period kernel generation, Granlund-Montgomery constant-divisor pass)
 
 USAGE
   hartii-kawpow info                         list the GPU and its limits
@@ -205,7 +206,7 @@ fn miner_opts(a: &Args) -> MinerOpts {
         }
         o.local = l;
     }
-    o.subgroup_override = parse_subgroup_opt(a);
+    o.subgroup_mode = Arc::new(AtomicU8::new(gpu::subgroup_mode_from_opt(parse_subgroup_opt(a))));
     o.opt = !a.flag("no-opt");
     o.glslc = a.kv.get("glslc").cloned();
     if let Some(d) = a.kv.get("cache-dir") {
@@ -297,7 +298,7 @@ fn cmd_bench(a: &Args) {
         *b = (i as u8).wrapping_mul(53).wrapping_add(17);
     }
     let (tx, rx) = channel::<Job>();
-    let mk = move |h: u64, n: u64| Job { id: format!("bench{}", n), header_hash: hh, seed_hash: None, target, height: h, clean: true, en_value: 0, en_bits: 0 };
+    let mk = move |h: u64, n: u64| Job { id: format!("bench{}", n), header_hash: hh, seed_hash: None, target, height: h, clean: true, en_value: 0, en_bits: 0, session_gen: 0 };
     tx.send(mk(height, 0)).unwrap();
     let swap = a.num_or_die::<f64>("period-swap");
     let stop = Arc::new(AtomicBool::new(false));
@@ -397,7 +398,7 @@ fn cmd_mine(a: &Args) {
     let (job_tx, job_rx) = channel::<Job>();
     let stop = Arc::new(AtomicBool::new(false));
     let headers: Arc<Mutex<stratum::JobHeaders>> = Arc::new(Mutex::new(stratum::JobHeaders::default()));
-    let effective_shuffle = opts.subgroup_override.unwrap_or(vk.info.subgroup_shuffle);
+    let effective_shuffle = gpu::effective_subgroup_shuffle_for_device(opts.subgroup_mode.load(Ordering::SeqCst), &vk.info, opts.local);
     let timeouts = stratum::SessionTimeouts::default();
 
     let http_state = Arc::new(Mutex::new(hartii_kawpow::status::HttpState {
@@ -413,6 +414,7 @@ fn cmd_mine(a: &Args) {
         failovers: 0,
         accepted: 0,
         rejected: 0,
+        shares_stale: 0,
         dups_dropped: 0,
         subgroup_shuffle: effective_shuffle,
         status: miner::Status::default(),
@@ -434,11 +436,20 @@ fn cmd_mine(a: &Args) {
     }
 
     let dedup = Arc::new(Mutex::new(stratum::ShareDedup::default()));
+    let sg_mode = opts.subgroup_mode.clone();
+    let vk_ref = vk.clone();
+    let local = opts.local;
     let (sh, st, pr2, hd, hs, dd) = (shared.clone(), stop.clone(), pr.clone(), headers.clone(), http_state.clone(), dedup.clone());
     let miner_thread = std::thread::spawn(move || {
         let _guard = MinerStopGuard { stop: st.clone(), http_state: hs.clone() };
         let r = miner::run(vk, opts, job_rx, &mut |e| {
             pr2(&e);
+            if matches!(e, Event::Status(_) | Event::Error(_) | Event::Kernel { .. } | Event::Log(_)) {
+                let shuffle_now = gpu::effective_subgroup_shuffle_for_device(sg_mode.load(Ordering::SeqCst), &vk_ref.info, local);
+                if let Ok(mut g) = hs.lock() {
+                    g.subgroup_shuffle = shuffle_now;
+                }
+            }
             if let Event::Status(s) = &e {
                 sh.latest_hashrate_hs.store(s.hashrate.max(0.0) as u64, Ordering::Relaxed);
                 if let Ok(mut g) = hs.lock() {
@@ -446,17 +457,42 @@ fn cmd_mine(a: &Args) {
                     g.last_miner_tick = Some(Instant::now());
                     g.accepted = sh.accepted.load(Ordering::Relaxed);
                     g.rejected = sh.rejected.load(Ordering::Relaxed);
+                    g.shares_stale = g.shares_stale.max(s.shares_stale);
                 }
             }
             if let Event::Share(s) = &e {
+                if let Some(reason) = miner::should_drop_share(sh.pause_mining.load(Ordering::SeqCst), sh.session_gen(), s) {
+                    if let Ok(mut g) = hs.lock() {
+                        g.shares_stale += 1;
+                    }
+                    pr2(&Event::Log(format!(
+                        "share dropped ({}): job {} nonce 0x{:016x} (gen {})",
+                        reason,
+                        sanitize_terminal(&s.job_id),
+                        s.nonce,
+                        s.session_gen
+                    )));
+                    return;
+                }
                 if !dd.lock().unwrap().check_and_insert(&s.job_id, s.nonce, 4096) {
                     if let Ok(mut g) = hs.lock() { g.dups_dropped += 1; }
                     pr2(&Event::Log(format!("duplicate share dropped locally (job {} nonce 0x{:016x})", sanitize_terminal(&s.job_id), s.nonce)));
                     return;
                 }
                 let hh = hd.lock().unwrap().get(&s.job_id);
-                let Some(hh) = hh else { return };
-                sh.submit_share(&s.job_id, s.nonce, &hh, &s.mix, &pr2);
+                let Some(hh) = hh else {
+                    if let Ok(mut g) = hs.lock() {
+                        g.shares_stale += 1;
+                    }
+                    return;
+                };
+                if !sh.submit_share_if_gen(s.session_gen, &s.job_id, s.nonce, &hh, &s.mix, &pr2)
+                    && (sh.pause_mining.load(Ordering::SeqCst) || sh.session_gen() != s.session_gen)
+                {
+                    if let Ok(mut g) = hs.lock() {
+                        g.shares_stale += 1;
+                    }
+                }
             }
         }, st.clone());
         let failed = r.is_err();
@@ -565,7 +601,7 @@ mod tests {
     #[test]
     fn version_and_docs_fence() {
         let ver = env!("CARGO_PKG_VERSION");
-        assert_eq!(ver, "0.5.0");
+        assert_eq!(ver, "0.6.0");
         assert!(USAGE.starts_with(&format!("hartii-kawpow {}", ver)));
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let readme = std::fs::read_to_string(root.join("README.md")).unwrap();

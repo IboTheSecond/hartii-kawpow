@@ -5,9 +5,9 @@
 use crate::json::{self, escape, sanitize_terminal, Json};
 use crate::kawpow::{hex_to_32, to_hex};
 use crate::miner::{Event, Job};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -96,24 +96,54 @@ pub fn submit_req(id: u64, user: &str, job_id: &str, nonce: u64, header_hash: &[
     )
 }
 
-/// Extranonce hex ("" or 1-4 bytes) -> (value, bits)
+/// Extranonce hex ("" or 1-4 bytes) -> Result<(value, bits), error>
+pub fn try_parse_extranonce(h: &str) -> Result<(u64, u32), String> {
+    if h.is_empty() {
+        return Ok((0, 0));
+    }
+    let hex = h.strip_prefix("0x").or_else(|| h.strip_prefix("0X")).unwrap_or(h);
+    if hex.is_empty() {
+        return Err("empty hex value after 0x prefix".into());
+    }
+    if hex.len() > 8 {
+        return Err(format!("extranonce exceeds 4 bytes ({} hex digits)", hex.len()));
+    }
+    if hex.len() % 2 != 0 {
+        return Err(format!("extranonce has odd hex length ({})", hex.len()));
+    }
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("extranonce contains non-hex characters".into());
+    }
+    u64::from_str_radix(hex, 16)
+        .map(|v| (v, hex.len() as u32 * 4))
+        .map_err(|e| format!("invalid hex extranonce: {}", e))
+}
+
+/// Extranonce hex ("" or 1-4 bytes) -> (value, bits); prefer `try_parse_extranonce` on live pool input.
 pub fn parse_extranonce(h: &str) -> (u64, u32) {
-    let h = h.strip_prefix("0x").or_else(|| h.strip_prefix("0X")).unwrap_or(h);
-    if h.is_empty() || h.len() > 8 || h.len() % 2 != 0 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return (0, 0);
-    }
-    match u64::from_str_radix(h, 16) {
-        Ok(v) => (v, h.len() as u32 * 4),
-        Err(_) => (0, 0),
-    }
+    try_parse_extranonce(h).unwrap_or((0, 0))
 }
 
 pub fn make_job(job_id: String, header_hash: [u8; 32], target: [u8; 32], height: u64, clean: bool, en: (u64, u32)) -> Job {
-    Job { id: job_id, header_hash, seed_hash: None, target, height, clean, en_value: en.0, en_bits: en.1 }
+    make_job_with_session(job_id, header_hash, None, target, height, clean, en, 0)
 }
 
 pub fn make_job_with_seed(job_id: String, header_hash: [u8; 32], seed_hash: Option<[u8; 32]>, target: [u8; 32], height: u64, clean: bool, en: (u64, u32)) -> Job {
-    Job { id: job_id, header_hash, seed_hash, target, height, clean, en_value: en.0, en_bits: en.1 }
+    make_job_with_session(job_id, header_hash, seed_hash, target, height, clean, en, 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn make_job_with_session(
+    job_id: String,
+    header_hash: [u8; 32],
+    seed_hash: Option<[u8; 32]>,
+    target: [u8; 32],
+    height: u64,
+    clean: bool,
+    en: (u64, u32),
+    session_gen: u64,
+) -> Job {
+    Job { id: job_id, header_hash, seed_hash, target, height, clean, en_value: en.0, en_bits: en.1, session_gen }
 }
 
 /// Normalize LMT lock option ("0".."3" or "3m"/"6m"/"12m") to canonical lock byte 0..=3.
@@ -177,6 +207,10 @@ impl JobHeaders {
     }
     pub fn is_empty(&self) -> bool {
         self.map.is_empty()
+    }
+    pub fn clear(&mut self) {
+        self.order.clear();
+        self.map.clear();
     }
 }
 
@@ -397,10 +431,62 @@ pub enum PendingReq {
     Hashrate,
 }
 
+pub const MAX_PENDING_REQS: usize = 256;
+
+/// Bounded FIFO map of outstanding RPC ids so dropped `eth_submitHashrate` replies never leak memory.
+#[derive(Default)]
+pub struct PendingMap {
+    order: VecDeque<u64>,
+    map: HashMap<u64, PendingReq>,
+}
+
+impl PendingMap {
+    pub fn insert(&mut self, id: u64, req: PendingReq, cap: usize) {
+        let cap = cap.max(1);
+        if !self.map.contains_key(&id) {
+            while self.map.len() >= cap {
+                if let Some(old) = self.order.pop_front() {
+                    self.map.remove(&old);
+                } else {
+                    break;
+                }
+            }
+            self.order.push_back(id);
+        }
+        self.map.insert(id, req);
+    }
+
+    pub fn remove(&mut self, id: &u64) -> Option<PendingReq> {
+        let res = self.map.remove(id);
+        if res.is_some() {
+            self.order.retain(|x| x != id);
+        }
+        res
+    }
+
+    pub fn clear(&mut self) {
+        self.order.clear();
+        self.map.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    pub fn get(&self, id: &u64) -> Option<&PendingReq> {
+        self.map.get(id)
+    }
+}
+
 pub struct ClientShared {
     pub writer: Mutex<Option<TcpStream>>,
     pub next_id: AtomicU64,
-    pub pending: Mutex<HashMap<u64, PendingReq>>,
+    pub session_gen: AtomicU64,
+    pub pending: Mutex<PendingMap>,
     pub accepted: AtomicU64,
     pub rejected: AtomicU64,
     pub latest_hashrate_hs: AtomicU64,
@@ -425,7 +511,8 @@ impl ClientShared {
         Arc::new(Self {
             writer: Mutex::new(None),
             next_id: AtomicU64::new(100),
-            pending: Mutex::new(HashMap::new()),
+            session_gen: AtomicU64::new(0),
+            pending: Mutex::new(PendingMap::default()),
             accepted: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
             latest_hashrate_hs: AtomicU64::new(0),
@@ -436,6 +523,10 @@ impl ClientShared {
         })
     }
 
+    pub fn session_gen(&self) -> u64 {
+        self.session_gen.load(Ordering::SeqCst)
+    }
+
     pub fn submit_share(
         &self,
         job_id: &str,
@@ -444,32 +535,91 @@ impl ClientShared {
         mix: &[u8; 32],
         emit: &dyn Fn(&Event),
     ) {
+        let _ = self.submit_share_inner(None, job_id, nonce, header_hash, mix, emit);
+    }
+
+    pub fn submit_share_if_gen(
+        &self,
+        expected_gen: u64,
+        job_id: &str,
+        nonce: u64,
+        header_hash: &[u8; 32],
+        mix: &[u8; 32],
+        emit: &dyn Fn(&Event),
+    ) -> bool {
+        self.submit_share_inner(Some(expected_gen), job_id, nonce, header_hash, mix, emit)
+    }
+
+    fn submit_share_inner(
+        &self,
+        expected_gen: Option<u64>,
+        job_id: &str,
+        nonce: u64,
+        header_hash: &[u8; 32],
+        mix: &[u8; 32],
+        emit: &dyn Fn(&Event),
+    ) -> bool {
         if self.dry_run {
+            if let Some(eg) = expected_gen {
+                if self.pause_mining.load(Ordering::SeqCst) || self.session_gen() != eg {
+                    return false;
+                }
+            }
             emit(&Event::Log(format!(
                 "dry-run: share for job {} NOT submitted",
                 sanitize_terminal(job_id)
             )));
-            return;
+            return true;
+        }
+        let mut w = self.writer.lock().unwrap();
+        if let Some(eg) = expected_gen {
+            if self.pause_mining.load(Ordering::SeqCst) || self.session_gen.load(Ordering::SeqCst) != eg {
+                return false;
+            }
         }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        self.pending
-            .lock()
-            .unwrap()
-            .insert(id, PendingReq::Submit(job_id.to_string()));
         let line = submit_req(id, &self.user, job_id, nonce, header_hash, mix);
-        let mut w = self.writer.lock().unwrap();
         match w.as_mut() {
             Some(sock) => {
-                if sock.write_all(line.as_bytes()).is_err() {
+                self.pending
+                    .lock()
+                    .unwrap()
+                    .insert(id, PendingReq::Submit(job_id.to_string()), MAX_PENDING_REQS);
+                if let Err(e) = sock.write_all(line.as_bytes()) {
                     self.pending.lock().unwrap().remove(&id);
-                    emit(&Event::Error("submit failed: pool connection lost".into()));
+                    let _ = sock.shutdown(Shutdown::Both);
+                    *w = None;
+                    emit(&Event::Error(format!(
+                        "submit failed: pool connection lost ({})",
+                        sanitize_terminal(&e.to_string())
+                    )));
+                    return false;
                 }
+                true
             }
             None => {
-                self.pending.lock().unwrap().remove(&id);
                 emit(&Event::Error("share found while disconnected: dropped".into()));
+                false
             }
         }
+    }
+}
+
+struct SessionGuard<'a> {
+    sh: &'a ClientShared,
+    headers: &'a Mutex<JobHeaders>,
+}
+
+impl Drop for SessionGuard<'_> {
+    fn drop(&mut self) {
+        {
+            let mut w = self.sh.writer.lock().unwrap();
+            *w = None;
+            self.sh.session_gen.fetch_add(1, Ordering::SeqCst);
+        }
+        self.sh.pending.lock().unwrap().clear();
+        self.headers.lock().unwrap().clear();
+        self.sh.pause_mining.store(true, Ordering::SeqCst);
     }
 }
 
@@ -511,16 +661,26 @@ fn run_session(
     let _ = sock.set_write_timeout(Some(timeouts.write));
     let mut init_w = sock.try_clone().map_err(|e| (e.to_string(), 0u64))?;
     let _ = init_w.set_write_timeout(Some(timeouts.write));
+    let shared_w = sock.try_clone().map_err(|e| (e.to_string(), 0u64))?;
+    let _ = shared_w.set_write_timeout(Some(timeouts.write));
+    let session_gen = {
+        let mut w = sh.writer.lock().unwrap();
+        *w = None;
+        sh.session_gen.fetch_add(1, Ordering::SeqCst) + 1
+    };
+    let _session_guard = SessionGuard { sh, headers };
     sh.pending.lock().unwrap().clear();
+    headers.lock().unwrap().clear();
     init_w
         .write_all(subscribe_req(1).as_bytes())
         .map_err(|e| (format!("subscribe write: {}", e), 0u64))?;
     init_w
         .write_all(authorize_req(2, user, pass).as_bytes())
         .map_err(|e| (format!("authorize write: {}", e), 0u64))?;
-    let shared_w = sock.try_clone().map_err(|e| (e.to_string(), 0u64))?;
-    let _ = shared_w.set_write_timeout(Some(timeouts.write));
-    *sh.writer.lock().unwrap() = Some(shared_w);
+    {
+        let mut w = sh.writer.lock().unwrap();
+        *w = Some(shared_w);
+    }
 
     let connected_at = Instant::now();
     let mut last_valid_job: Option<Instant> = None;
@@ -556,18 +716,25 @@ fn run_session(
         }
         if authorized && last_keepalive.elapsed() >= timeouts.keepalive {
             let id = sh.next_id.fetch_add(1, Ordering::SeqCst);
-            sh.pending.lock().unwrap().insert(id, PendingReq::Hashrate);
             let rate = sh.latest_hashrate_hs.load(Ordering::Relaxed);
             let ka = hashrate_req(id, rate, &sh.worker_id);
             let write_res = {
                 let mut w = sh.writer.lock().unwrap();
                 match w.as_mut() {
-                    Some(s) => s.write_all(ka.as_bytes()),
+                    Some(s) => {
+                        sh.pending.lock().unwrap().insert(id, PendingReq::Hashrate, MAX_PENDING_REQS);
+                        let res = s.write_all(ka.as_bytes());
+                        if res.is_err() {
+                            sh.pending.lock().unwrap().remove(&id);
+                            let _ = s.shutdown(Shutdown::Both);
+                            *w = None;
+                        }
+                        res
+                    }
                     None => Err(std::io::Error::new(ErrorKind::NotConnected, "disconnected")),
                 }
             };
             if let Err(e) = write_res {
-                sh.pending.lock().unwrap().remove(&id);
                 return Err((format!("keepalive write failed: {}", e), valid_jobs));
             }
             last_keepalive = Instant::now();
@@ -631,7 +798,7 @@ fn run_session(
                     g.mining_paused = false;
                     g.last_job_at = Some(now);
                 }
-                let _ = job_tx.send(make_job_with_seed(
+                let _ = job_tx.send(make_job_with_session(
                     job_id,
                     header_hash,
                     seed_hash,
@@ -639,10 +806,25 @@ fn run_session(
                     height,
                     clean,
                     en,
+                    session_gen,
                 ));
             }
             Ok(Msg::SetTarget(t)) => target = Some(t),
-            Ok(Msg::SetExtranonce(e)) => en = parse_extranonce(&e),
+            Ok(Msg::SetExtranonce(e)) => match try_parse_extranonce(&e) {
+                Ok(parsed) => {
+                    en = parsed;
+                    emit(&Event::Log(format!(
+                        "extranonce updated: {} ({} bits)",
+                        sanitize_terminal(&e),
+                        en.1
+                    )));
+                }
+                Err(reason) => emit(&Event::Error(format!(
+                    "ignored malformed extranonce '{}': {}",
+                    sanitize_terminal(&e),
+                    sanitize_terminal(&reason)
+                ))),
+            },
             Ok(Msg::Response {
                 id,
                 ok,
@@ -652,12 +834,22 @@ fn run_session(
                 1 => {
                     if let Some(arr) = result.as_arr() {
                         if let Some(e) = arr.get(1).and_then(|x| x.as_str()) {
-                            en = parse_extranonce(e);
-                            emit(&Event::Log(format!(
-                                "subscribed, extranonce {} ({} bits)",
-                                sanitize_terminal(e),
-                                en.1
-                            )));
+                            match try_parse_extranonce(e) {
+                                Ok(parsed) => {
+                                    en = parsed;
+                                    emit(&Event::Log(format!(
+                                        "subscribed, extranonce {} ({} bits)",
+                                        sanitize_terminal(e),
+                                        en.1
+                                    )));
+                                }
+                                Err(reason) => emit(&Event::Error(format!(
+                                    "ignored malformed subscribe extranonce '{}': {} (keeping {} bits)",
+                                    sanitize_terminal(e),
+                                    sanitize_terminal(&reason),
+                                    en.1
+                                ))),
+                            }
                         }
                     }
                 }
@@ -683,12 +875,18 @@ fn run_session(
                         let safe_job = sanitize_terminal(&job);
                         if ok {
                             let n = sh.accepted.fetch_add(1, Ordering::Relaxed) + 1;
+                            if let Ok(mut g) = http_state.lock() {
+                                g.accepted = sh.accepted.load(Ordering::Relaxed);
+                            }
                             emit(&Event::Log(format!(
                                 "share accepted (job {}) total {}",
                                 safe_job, n
                             )));
                         } else {
                             let n = sh.rejected.fetch_add(1, Ordering::Relaxed) + 1;
+                            if let Ok(mut g) = http_state.lock() {
+                                g.rejected = sh.rejected.load(Ordering::Relaxed);
+                            }
                             let safe_err = sanitize_terminal(&error.unwrap_or_default());
                             emit(&Event::Log(format!(
                                 "share REJECTED (job {}): {} total {}",
@@ -1044,5 +1242,124 @@ mod tests {
         assert!(!saw_submit.load(Ordering::SeqCst), "dry_run must NEVER write mining.submit");
         assert!(pause.load(Ordering::SeqCst), "after session disconnect/stop, pause_mining must be re-engaged");
         assert_eq!(http_state.lock().unwrap().failovers, 1, "must record 1 failover");
+    }
+
+    #[test]
+    fn extranonce_validation_rejects_malformed() {
+        assert_eq!(try_parse_extranonce("").unwrap(), (0, 0));
+        assert_eq!(try_parse_extranonce("7f").unwrap(), (0x7f, 8));
+        assert_eq!(try_parse_extranonce("0x0102").unwrap(), (0x0102, 16));
+        assert_eq!(try_parse_extranonce("0Xdeadbeef").unwrap(), (0xdead_beef, 32));
+        for bad in ["0x", "0X", "abc", "0102030405", "zz", "+1", " 1", "-1"] {
+            assert!(try_parse_extranonce(bad).is_err(), "expected error for extranonce {:?}", bad);
+            assert_eq!(parse_extranonce(bad), (0, 0));
+        }
+    }
+
+    #[test]
+    fn pending_map_caps_fifo_at_max() {
+        let mut p = PendingMap::default();
+        for i in 0..(MAX_PENDING_REQS as u64 + 50) {
+            let req = if i % 2 == 0 { PendingReq::Hashrate } else { PendingReq::Submit(format!("j{}", i)) };
+            p.insert(i, req, MAX_PENDING_REQS);
+        }
+        assert_eq!(p.len(), MAX_PENDING_REQS);
+        assert!(p.get(&0).is_none());
+        assert!(p.get(&49).is_none());
+        assert!(p.get(&50).is_some());
+        assert!(p.get(&(MAX_PENDING_REQS as u64 + 49)).is_some());
+        assert!(p.remove(&50).is_some());
+        assert_eq!(p.len(), MAX_PENDING_REQS - 1);
+        p.insert(9999, PendingReq::Hashrate, MAX_PENDING_REQS);
+        assert_eq!(p.len(), MAX_PENDING_REQS);
+        assert!(p.get(&51).is_some(), "freeing a slot via remove must avoid evicting live entry");
+    }
+
+    #[test]
+    fn session_gen_rolls_over_and_clears_headers_and_pending() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::mpsc::channel;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut r = BufReader::new(sock.try_clone().unwrap());
+            let mut line = String::new();
+            while r.read_line(&mut line).unwrap_or(0) > 0 {
+                if line.contains("mining.subscribe") {
+                    let _ = sock.write_all(b"{\"id\":1,\"result\":[null,\"bad\"],\"error\":null}\n");
+                } else if line.contains("mining.authorize") {
+                    let _ = sock.write_all(b"{\"id\":2,\"result\":true,\"error\":null}\n");
+                    let notify = format!(
+                        "{{\"id\":null,\"method\":\"mining.notify\",\"params\":[\"job1\",\"{}\",\"{}\",\"{}\",true,120,\"1b00ffff\"]}}\n",
+                        "11".repeat(32),
+                        to_hex(&crate::ethash::seed_hash(0)),
+                        format!("00000001{}", "f".repeat(56))
+                    );
+                    let _ = sock.write_all(notify.as_bytes());
+                    std::thread::sleep(Duration::from_millis(80));
+                    break;
+                }
+                line.clear();
+            }
+        });
+
+        let pause = Arc::new(AtomicBool::new(true));
+        let sh = ClientShared::new("u.w".into(), false, pause.clone());
+        assert_eq!(sh.session_gen(), 0);
+        let headers = Arc::new(Mutex::new(JobHeaders::default()));
+        headers.lock().unwrap().insert("stale_job".into(), [0xaa; 32], 64);
+        sh.pending.lock().unwrap().insert(999, PendingReq::Hashrate, MAX_PENDING_REQS);
+        let http_state = Arc::new(Mutex::new(crate::status::HttpState::default()));
+        let (job_tx, job_rx) = channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let errs = Arc::new(Mutex::new(Vec::<String>::new()));
+        let errs2 = errs.clone();
+        let timeouts = SessionTimeouts {
+            connect: Duration::from_secs(1),
+            read_slice: Duration::from_millis(30),
+            write: Duration::from_secs(1),
+            first_job: Duration::from_secs(1),
+            job_silence: Duration::from_secs(2),
+            keepalive: Duration::from_secs(10),
+            ..SessionTimeouts::default()
+        };
+        let _ = run_session(
+            &format!("127.0.0.1:{}", port),
+            "u.w",
+            "x",
+            false,
+            &timeouts,
+            &sh,
+            &headers,
+            &http_state,
+            &job_tx,
+            &|e| {
+                if let Event::Error(m) = e {
+                    errs2.lock().unwrap().push(m.clone());
+                }
+            },
+            &stop,
+        );
+        let _ = server.join();
+        let job = job_rx.try_recv().expect("received job1");
+        assert_eq!(job.id, "job1");
+        assert_eq!(job.session_gen, 1, "first session must stamp session_gen=1");
+        assert_eq!(sh.session_gen(), 2, "disconnect must bump session_gen from 1 to 2");
+        assert!(headers.lock().unwrap().is_empty(), "disconnect must clear JobHeaders");
+        assert!(sh.pending.lock().unwrap().is_empty(), "disconnect must clear pending requests");
+        assert!(pause.load(Ordering::SeqCst), "disconnect must re-engage pause_mining");
+        assert!(
+            errs.lock().unwrap().iter().any(|m| m.contains("malformed subscribe extranonce")),
+            "malformed extranonce must emit an error warning, got {:?}",
+            *errs.lock().unwrap()
+        );
+        assert!(
+            !sh.submit_share_if_gen(1, "job1", 7, &[0; 32], &[0; 32], &|_| {}),
+            "old session_gen share must be dropped"
+        );
     }
 }

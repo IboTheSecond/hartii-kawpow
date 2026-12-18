@@ -5,6 +5,7 @@ use crate::kawpow::Program;
 use crate::vk::*;
 use std::path::PathBuf;
 use std::ptr::null;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -13,7 +14,49 @@ const STORAGE: u32 = 7;
 const COMPUTE: u32 = 0x20;
 pub const DEFAULT_FENCE_TIMEOUT: Duration = Duration::from_secs(15);
 
+pub const SUBGROUP_AUTO: u8 = 0;
+pub const SUBGROUP_OFF: u8 = 1;
+pub const SUBGROUP_ON: u8 = 2;
+
+pub fn subgroup_mode_from_opt(ov: Option<bool>) -> u8 {
+    match ov {
+        None => SUBGROUP_AUTO,
+        Some(false) => SUBGROUP_OFF,
+        Some(true) => SUBGROUP_ON,
+    }
+}
+
+pub fn shared_mem_needed(local: u32, subgroup_shuffle: bool) -> u32 {
+    if subgroup_shuffle {
+        16384
+    } else {
+        16384 + 8 * (local / 16) + 12 * local
+    }
+}
+
+pub fn should_require_subgroup_size_16(subgroup_shuffle: bool, info: &DeviceInfo, local: u32) -> bool {
+    subgroup_shuffle
+        && (info.subgroup_size < 16 || info.vendor_id == 0x8086)
+        && info.subgroup_size_control
+        && info.min_subgroup_size <= 16
+        && info.max_subgroup_size >= 16
+        && local % 16 == 0
+}
+
+pub fn effective_subgroup_shuffle_for_device(mode: u8, info: &DeviceInfo, local: u32) -> bool {
+    match mode {
+        SUBGROUP_OFF => false,
+        SUBGROUP_ON => true,
+        _ => info.subgroup_shuffle && info.subgroup_size > 0 && local % info.subgroup_size == 0,
+    }
+}
+
+fn is_gpu_hang_err(e: &str) -> bool {
+    e.contains("timed out") || e.contains("device lost")
+}
+
 /// A compiled search pipeline for one period.
+#[derive(Clone, Copy)]
 pub struct Kernel {
     pub period: u64,
     pub pipeline: Handle,
@@ -34,11 +77,11 @@ pub struct KernelFactory {
     pub local: u32,
     pub layout: Layout,
     pub opt: bool,
-    pub subgroup_override: Option<bool>,
+    pub subgroup_mode: Arc<AtomicU8>,
 }
 impl KernelFactory {
     pub fn effective_subgroup_shuffle(&self) -> bool {
-        self.subgroup_override.unwrap_or(self.vk.info.subgroup_shuffle)
+        effective_subgroup_shuffle_for_device(self.subgroup_mode.load(Ordering::SeqCst), &self.vk.info, self.local)
     }
     pub fn build(&self, period: u64) -> Result<Kernel, String> {
         self.build_with_shuffle(period, self.effective_subgroup_shuffle())
@@ -114,12 +157,7 @@ fn make_pipeline(vk: &Vk, module: Handle, layout: Handle) -> Result<Handle, Stri
 }
 
 fn make_pipeline_search(vk: &Vk, module: Handle, layout: Handle, subgroup_shuffle: bool, local: u32) -> Result<Handle, String> {
-    let req16_intel = subgroup_shuffle
-        && vk.info.subgroup_size_control
-        && vk.info.vendor_id == 0x8086
-        && vk.info.min_subgroup_size <= 16
-        && vk.info.max_subgroup_size >= 16
-        && local % 16 == 0;
+    let req16 = should_require_subgroup_size_16(subgroup_shuffle, &vk.info, local);
     let req_sg = PipelineShaderStageRequiredSubgroupSizeCreateInfo {
         sType: ST_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
         pNext: null(),
@@ -127,9 +165,9 @@ fn make_pipeline_search(vk: &Vk, module: Handle, layout: Handle, subgroup_shuffl
     };
     let full_sg = subgroup_shuffle
         && vk.info.subgroup_size_control
-        && (req16_intel || (vk.info.subgroup_size >= 16 && local % vk.info.subgroup_size == 0));
+        && (req16 || (vk.info.subgroup_size >= 16 && local % vk.info.subgroup_size == 0));
     let stage_flags = if full_sg { PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT } else { 0 };
-    let stage_pnext = if req16_intel { &req_sg as *const _ as *const std::ffi::c_void } else { null() };
+    let stage_pnext = if req16 { &req_sg as *const _ as *const std::ffi::c_void } else { null() };
     let ci = ComputePipelineCreateInfo {
         sType: ST_COMPUTE_PIPELINE_CREATE_INFO,
         pNext: null(),
@@ -186,8 +224,9 @@ pub struct Engine {
     pub glslc: PathBuf,
     pub cache_dir: PathBuf,
     pub opt: bool,
-    pub subgroup_override: Option<bool>,
+    pub subgroup_mode: Arc<AtomicU8>,
     pub fence_timeout: Duration,
+    pub gpu_hung: bool,
     set_layout: Handle,
     pub pipe_layout: Handle,
     pool: Handle,
@@ -214,7 +253,7 @@ struct DagJob {
 
 impl Engine {
     pub fn new(vk: Arc<Vk>, layout: Layout, local: u32, glslc: PathBuf, cache_dir: PathBuf, opt: bool) -> Result<Engine, String> {
-        Self::new_with_subgroup(vk, layout, local, glslc, cache_dir, opt, None)
+        Self::new_with_subgroup(vk, layout, local, glslc, cache_dir, opt, Arc::new(AtomicU8::new(SUBGROUP_AUTO)))
     }
 
     pub fn new_with_subgroup(
@@ -224,7 +263,7 @@ impl Engine {
         glslc: PathBuf,
         cache_dir: PathBuf,
         opt: bool,
-        subgroup_override: Option<bool>,
+        subgroup_mode: Arc<AtomicU8>,
     ) -> Result<Engine, String> {
         if local == 0 || local % 16 != 0 || local > vk.info.max_wg_invocations {
             return Err(format!("local size {} must be a positive multiple of 16 and <= {}", local, vk.info.max_wg_invocations));
@@ -232,8 +271,8 @@ impl Engine {
         if layout.chunk_bytes() > vk.info.max_storage_buffer_range as u64 {
             return Err(format!("chunk {} B exceeds maxStorageBufferRange {}", layout.chunk_bytes(), vk.info.max_storage_buffer_range));
         }
-        let use_shuffle = subgroup_override.unwrap_or(vk.info.subgroup_shuffle);
-        let need_shared = if use_shuffle { 16384 } else { 16384 + 8 * (local / 16) + 12 * local };
+        let use_shuffle = effective_subgroup_shuffle_for_device(subgroup_mode.load(Ordering::SeqCst), &vk.info, local);
+        let need_shared = shared_mem_needed(local, use_shuffle);
         if vk.info.max_compute_shared < need_shared {
             return Err(format!(
                 "not enough compute shared memory ({} B needed, device limit {} B)",
@@ -296,8 +335,9 @@ impl Engine {
                 glslc,
                 cache_dir,
                 opt,
-                subgroup_override,
+                subgroup_mode,
                 fence_timeout: DEFAULT_FENCE_TIMEOUT,
+                gpu_hung: false,
                 set_layout,
                 pipe_layout,
                 pool,
@@ -327,7 +367,7 @@ impl Engine {
             local: self.local,
             layout: self.layout,
             opt: self.opt,
-            subgroup_override: self.subgroup_override,
+            subgroup_mode: self.subgroup_mode.clone(),
         }
     }
 
@@ -393,7 +433,7 @@ impl Engine {
     }
 
     pub fn free_dag(&mut self) {
-        if self.slots[0].in_flight || self.slots[1].in_flight {
+        if !self.gpu_hung && (self.slots[0].in_flight || self.slots[1].in_flight) {
             self.vk.wait_idle();
         }
         if let Some(j) = self.dag_job.take() {
@@ -417,7 +457,13 @@ impl Engine {
         let nch = self.layout.chunks();
         let cache_bytes: &[u8] = unsafe { std::slice::from_raw_parts(cache.as_ptr() as *const u8, cache.len() * 4) };
         let cb = self.vk.buffer(cache_bytes.len() as u64, BUF_STORAGE | BUF_TRANSFER_DST, MEM_DEVICE_LOCAL, false)?;
-        self.upload(&cb, cache_bytes)?;
+        if let Err(e) = self.upload(&cb, cache_bytes) {
+            if is_gpu_hang_err(&e) {
+                self.gpu_hung = true;
+            }
+            self.vk.free_buffer(&cb);
+            return Err(e);
+        }
         self.cache_buf = Some(cb);
         for i in 0..nch {
             let sz = self.layout.chunk_size(i);
@@ -486,6 +532,9 @@ impl Engine {
             }
         }
         if let Err(e) = r {
+            if is_gpu_hang_err(&e) {
+                self.gpu_hung = true;
+            }
             self.dag_job = Some(j);
             return Err(e);
         }
@@ -618,7 +667,12 @@ impl Engine {
         if !slot.in_flight {
             return Ok((vec![], 0));
         }
-        vk.wait_fence(slot.fence, timeout)?;
+        if let Err(e) = vk.wait_fence(slot.fence, timeout) {
+            if is_gpu_hang_err(&e) {
+                self.gpu_hung = true;
+            }
+            return Err(e);
+        }
         slot.in_flight = false;
         let mut v = vec![];
         let count = unsafe { std::ptr::read_volatile(slot.out.ptr as *const u32) };
@@ -705,7 +759,7 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        if self.slots[0].in_flight || self.slots[1].in_flight {
+        if !self.gpu_hung && (self.slots[0].in_flight || self.slots[1].in_flight) {
             self.vk.wait_idle();
         }
         self.free_dag();
@@ -733,4 +787,64 @@ pub fn header_words(h: &[u8; 32]) -> [u32; 8] {
 /// Top 64 bits of a big-endian 256-bit target as two words.
 pub fn target_words(t: &[u8; 32]) -> (u32, u32) {
     (u32::from_be_bytes(t[0..4].try_into().unwrap()), u32::from_be_bytes(t[4..8].try_into().unwrap()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_info(vendor_id: u32, subgroup_size: u32, size_ctrl: bool, min_sg: u32, max_sg: u32, shuffle: bool) -> DeviceInfo {
+        DeviceInfo {
+            name: "test-gpu".into(),
+            vendor_id,
+            device_type: 2,
+            api_version: (1 << 22) | (3 << 12),
+            max_storage_buffer_range: u32::MAX,
+            max_compute_shared: 49152,
+            max_wg_count: [65535, 65535, 65535],
+            max_wg_invocations: 1024,
+            max_wg_size: [1024, 1024, 64],
+            max_push_constants: 128,
+            max_alloc_size: 4u64 << 30,
+            mem_types: vec![],
+            heaps: vec![],
+            timestamp_period: 1.0,
+            subgroup_size,
+            subgroup_shuffle: shuffle,
+            subgroup_shuffle_capable: shuffle,
+            subgroup_size_control: size_ctrl,
+            min_subgroup_size: min_sg,
+            max_subgroup_size: max_sg,
+        }
+    }
+
+    #[test]
+    fn subgroup_req16_and_auto_alignment_gating() {
+        let non_intel_sg8 = fake_info(0x1002, 8, true, 8, 32, true);
+        assert!(should_require_subgroup_size_16(true, &non_intel_sg8, 128));
+        assert!(!should_require_subgroup_size_16(false, &non_intel_sg8, 128));
+        assert!(!should_require_subgroup_size_16(true, &fake_info(0x1002, 8, false, 8, 32, true), 128));
+        assert!(!should_require_subgroup_size_16(true, &fake_info(0x1002, 8, true, 8, 8, true), 128));
+        assert!(!should_require_subgroup_size_16(true, &fake_info(0x1002, 32, true, 16, 32, true), 128));
+        let intel_sg32 = fake_info(0x8086, 32, true, 8, 32, true);
+        assert!(should_require_subgroup_size_16(true, &intel_sg32, 128));
+
+        let amd_sg64 = fake_info(0x1002, 64, true, 32, 64, true);
+        assert!(!effective_subgroup_shuffle_for_device(SUBGROUP_AUTO, &amd_sg64, 32));
+        assert!(effective_subgroup_shuffle_for_device(SUBGROUP_AUTO, &amd_sg64, 64));
+        assert!(effective_subgroup_shuffle_for_device(SUBGROUP_AUTO, &amd_sg64, 128));
+        assert!(effective_subgroup_shuffle_for_device(SUBGROUP_ON, &amd_sg64, 32));
+        assert!(!effective_subgroup_shuffle_for_device(SUBGROUP_OFF, &amd_sg64, 128));
+        assert!(!effective_subgroup_shuffle_for_device(SUBGROUP_AUTO, &fake_info(0x10de, 32, false, 0, 0, true), 16));
+        assert!(effective_subgroup_shuffle_for_device(SUBGROUP_AUTO, &fake_info(0x10de, 32, false, 0, 0, true), 128));
+    }
+
+    #[test]
+    fn shared_mem_needed_matches_layout() {
+        assert_eq!(shared_mem_needed(128, true), 16384);
+        assert_eq!(shared_mem_needed(128, false), 16384 + 8 * 8 + 12 * 128);
+        assert!(is_gpu_hang_err("vkWaitForFences timed out after 15.0 s (possible GPU hang)"));
+        assert!(is_gpu_hang_err("GPU device lost (VkResult -4, driver reset/TDR)"));
+        assert!(!is_gpu_hang_err("out of device memory"));
+    }
 }
