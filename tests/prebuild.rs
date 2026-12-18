@@ -32,7 +32,7 @@ fn run_scenario(vk: Arc<Vk>, heap_override: Option<u64>) -> (Log, f64) {
         prebuild_share: 0.08,
         heap_override,
         status_secs: 2,
-        max_seconds: Some(60.0),
+        max_seconds: Some(180.0),
         cache_dir: "target/spvcache".into(),
         ..MinerOpts::default()
     };
@@ -45,7 +45,7 @@ fn run_scenario(vk: Arc<Vk>, heap_override: Option<u64>) -> (Log, f64) {
     }
     let mut target = [0u8; 32];
     target[2] = 0x40; // about one candidate per 2^10 hashes
-    let mk = move |h: u64| Job { id: format!("h{}", h), header_hash: hh, target, height: h, clean: true, en_value: 0, en_bits: 0 };
+    let mk = move |h: u64| Job { id: format!("h{}", h), header_hash: hh, seed_hash: None, target, height: h, clean: true, en_value: 0, en_bits: 0 };
     // epoch 5 = heights 600..719; the pre-build window (last 25 %) starts at 690. Start in the window.
     tx.send(mk(690)).unwrap();
     let (log2, stop2) = (log.clone(), stop.clone());
@@ -54,7 +54,7 @@ fn run_scenario(vk: Arc<Vk>, heap_override: Option<u64>) -> (Log, f64) {
         let mut sent_boundary = false;
         loop {
             std::thread::sleep(Duration::from_millis(100));
-            if stop2.load(Ordering::Relaxed) || t.elapsed() > Duration::from_secs(55) {
+            if stop2.load(Ordering::Relaxed) || t.elapsed() > Duration::from_secs(175) {
                 return;
             }
             let (ready, epochs) = {

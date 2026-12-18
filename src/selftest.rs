@@ -12,17 +12,46 @@ fn top64(d: &[u8; 32]) -> u64 {
 }
 
 pub fn run(vk: Arc<Vk>, local: u32, glslc: PathBuf, log: &mut dyn FnMut(String)) -> Result<(), String> {
+    run_with_subgroup(vk, local, glslc, None, log)
+}
+
+pub fn run_with_subgroup(
+    vk: Arc<Vk>,
+    local: u32,
+    glslc: PathBuf,
+    subgroup_override: Option<bool>,
+    log: &mut dyn FnMut(String),
+) -> Result<(), String> {
     let ctx = EpochCtx::custom(3, 1 << 20, 32 << 20);
     let layout = Layout { dataset_bytes: ctx.dataset_bytes, chunk_shift: 22 };
-    run_ctx(vk, local, glslc, &ctx, layout, log)
+    run_ctx_with_subgroup(vk, local, glslc, &ctx, layout, subgroup_override, log)
 }
 
 /// Same checks for any epoch context and chunk layout (used with the real epoch-622 cache and production 512 MiB chunks).
 pub fn run_ctx(vk: Arc<Vk>, local: u32, glslc: PathBuf, ctx: &EpochCtx, layout: Layout, log: &mut dyn FnMut(String)) -> Result<(), String> {
-    let mut eng = Engine::new(vk, layout, local, glslc, "target/spvcache".into(), true)?;
+    run_ctx_with_subgroup(vk, local, glslc, ctx, layout, None, log)
+}
+
+pub fn run_ctx_with_subgroup(
+    vk: Arc<Vk>,
+    local: u32,
+    glslc: PathBuf,
+    ctx: &EpochCtx,
+    layout: Layout,
+    subgroup_override: Option<bool>,
+    log: &mut dyn FnMut(String),
+) -> Result<(), String> {
+    let mut eng = Engine::new_with_subgroup(vk, layout, local, glslc, "target/spvcache".into(), true, subgroup_override)?;
     let mut lf = |s: String| log(s);
     let took = eng.build_dag(&ctx.cache, None, &mut lf)?;
-    log(format!("DAG {} MiB in {} chunks built on the GPU in {:?}", ctx.dataset_bytes >> 20, layout.chunks(), took));
+    log(format!(
+        "DAG {} MiB in {} chunks built on the GPU in {:?} (local={}, subgroup_shuffle={})",
+        ctx.dataset_bytes >> 20,
+        layout.chunks(),
+        took,
+        local,
+        eng.factory().effective_subgroup_shuffle()
+    ));
     let items = ctx.dataset_bytes / 64;
     let per_chunk = layout.chunk_bytes() / 64;
     let mut idx: Vec<u64> = (0..600).collect();
@@ -75,11 +104,14 @@ pub fn run_ctx(vk: Arc<Vk>, local: u32, glslc: PathBuf, ctx: &EpochCtx, layout: 
                 return Err(format!("period {}: candidate mismatch at nonce {:#x}", period, e.0));
             }
         }
-        log(format!("period {} (kernel built in {} ms): {} of {} hashes passed; GPU set == CPU set, mix hashes equal", period, k.compile_ms, got.len(), hashes));
+        log(format!("period {} (kernel built in {} ms, shuffle={}): {} of {} hashes passed; GPU set == CPU set, mix hashes equal", period, k.compile_ms, k.subgroup_shuffle, got.len(), hashes));
+        let kat_nonce = eng.verify_kernel_kat(0, &k, &prog, ctx)?;
+        log(format!("period {} 1-nonce KAT verified at nonce {:#x}", period, kat_nonce));
         let job = SearchJob { header_words: header_words(&hh), t0: u32::MAX, t1: u32::MAX };
-        eng.submit(1, &k, &job, nonce_start, 256, 2)?;
+        let cap_hashes = 256u32.max(local);
+        eng.submit(1, &k, &job, nonce_start, cap_hashes, 2)?;
         let (got, dropped) = eng.collect(1)?;
-        if got.len() != 32 || dropped != 256 - 32 {
+        if got.len() != 32 || dropped != cap_hashes - 32 {
             return Err(format!("result cap: got {} dropped {}", got.len(), dropped));
         }
         for g in &got {

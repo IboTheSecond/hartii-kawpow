@@ -348,17 +348,51 @@ pub fn digest_leq(digest: &[u8; 32], target: &[u8; 32]) -> bool {
     digest <= target
 }
 
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 pub fn hex_to_32(s: &str) -> Option<[u8; 32]> {
-    let s = s.trim_start_matches("0x");
-    if s.len() != 64 {
+    let s = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+    let b = s.as_bytes();
+    if b.len() != 64 {
         return None;
     }
     let mut o = [0u8; 32];
     for i in 0..32 {
-        o[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+        let hi = hex_nibble(b[i * 2])?;
+        let lo = hex_nibble(b[i * 2 + 1])?;
+        o[i] = (hi << 4) | lo;
     }
     Some(o)
 }
 pub fn to_hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{:02x}", x)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_to_32_rejects_non_ascii_and_signs_without_panicking() {
+        assert_eq!(hex_to_32(&"+f".repeat(32)), None, "leading + signs must not parse as hex bytes");
+        assert_eq!(hex_to_32(&format!("0x0x{}", "aa".repeat(30))), None, "duplicate 0x prefix must be rejected");
+        let non_ascii_64_bytes = format!("\u{20ac}{}", "a".repeat(61));
+        assert_eq!(non_ascii_64_bytes.len(), 64);
+        assert_eq!(hex_to_32(&non_ascii_64_bytes), None, "64-byte UTF-8 non-ASCII string must return None, not panic");
+        assert_eq!(hex_to_32(&"a".repeat(63)), None);
+        assert_eq!(hex_to_32(&"a".repeat(65)), None);
+        let valid = format!("0x{}{}", "01ab".repeat(8), "CDEF".repeat(8));
+        let parsed = hex_to_32(&valid).expect("valid mixed-case 0x hex");
+        assert_eq!(parsed[0], 0x01);
+        assert_eq!(parsed[1], 0xab);
+        assert_eq!(parsed[16], 0xcd);
+        assert_eq!(parsed[17], 0xef);
+    }
 }

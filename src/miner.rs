@@ -20,6 +20,7 @@ pub struct Job {
     pub id: String,
     /// sha256d of the 80-byte donor header input, display order: exactly what the stratum notify carries
     pub header_hash: [u8; 32],
+    pub seed_hash: Option<[u8; 32]>,
     pub target: [u8; 32],
     pub height: u64,
     pub clean: bool,
@@ -40,7 +41,9 @@ pub struct ShareEv {
 #[derive(Clone, Debug, Default)]
 pub struct Status {
     pub hashrate: f64,
+    pub steady_hashrate: f64,
     pub avg_hashrate: f64,
+    pub mining_s: f64,
     pub hashes: u64,
     pub shares_found: u64,
     pub gpu_invalid: u64,
@@ -81,13 +84,13 @@ impl Event {
             Event::Prebuild { epoch, plan, state } => format!("{{\"type\":\"prebuild\",\"epoch\":{},\"plan\":{},\"state\":{}}}", epoch, escape(plan), escape(state)),
             Event::Epoch { epoch, prebuilt, stall_ms } => format!("{{\"type\":\"epoch\",\"epoch\":{},\"prebuilt\":{},\"stall_ms\":{}}}", epoch, prebuilt, stall_ms),
             Event::Status(s) => format!(
-                "{{\"type\":\"status\",\"hashrate_hs\":{:.0},\"avg_hashrate_hs\":{:.0},\"hashes\":{},\"shares_found\":{},\"gpu_invalid\":{},\"dropped_results\":{},\"height\":{},\"period\":{},\"epoch\":{},\"batch\":{},\"uptime_s\":{:.0},\"kernel_stalls\":{}}}",
-                s.hashrate, s.avg_hashrate, s.hashes, s.shares_found, s.gpu_invalid, s.dropped_results, s.height, s.period, s.epoch, s.batch, s.uptime_s, s.kernel_stalls
+                "{{\"type\":\"status\",\"hashrate_hs\":{:.0},\"steady_hashrate_hs\":{:.0},\"avg_hashrate_hs\":{:.0},\"mining_s\":{:.1},\"hashes\":{},\"shares_found\":{},\"gpu_invalid\":{},\"dropped_results\":{},\"height\":{},\"period\":{},\"epoch\":{},\"batch\":{},\"uptime_s\":{:.0},\"kernel_stalls\":{}}}",
+                s.hashrate, s.steady_hashrate, s.avg_hashrate, s.mining_s, s.hashes, s.shares_found, s.gpu_invalid, s.dropped_results, s.height, s.period, s.epoch, s.batch, s.uptime_s, s.kernel_stalls
             ),
         }
     }
     pub fn text(&self) -> String {
-        match self {
+        let raw = match self {
             Event::Log(m) => m.clone(),
             Event::Error(m) => format!("ERROR {}", m),
             Event::Job { id, height, period, epoch } => format!("job {} height {} period {} epoch {}", id, height, period, epoch),
@@ -97,8 +100,9 @@ impl Event {
             Event::Share(s) => format!("SHARE job {} nonce 0x{:016x} digest {}{}", s.job_id, s.nonce, &to_hex(&s.digest)[..16], if s.stale { " (stale)" } else { "" }),
             Event::Prebuild { epoch, plan, state } => format!("prebuild epoch {} ({}): {}", epoch, plan, state),
             Event::Epoch { epoch, prebuilt, stall_ms } => format!("epoch {} active ({}, stall {} ms)", epoch, if *prebuilt { "pre-built DAG" } else { "rebuilt after the boundary" }, stall_ms),
-            Event::Status(s) => format!("{:.3} MH/s (avg {:.3}) hashes {} shares {} invalid {} height {} period {} batch {}", s.hashrate / 1e6, s.avg_hashrate / 1e6, s.hashes, s.shares_found, s.gpu_invalid, s.height, s.period, s.batch),
-        }
+            Event::Status(s) => format!("{:.3} MH/s (avg {:.3}, steady {:.3}) hashes {} shares {} invalid {} height {} period {} batch {}", s.hashrate / 1e6, s.avg_hashrate / 1e6, s.steady_hashrate / 1e6, s.hashes, s.shares_found, s.gpu_invalid, s.height, s.period, s.batch),
+        };
+        crate::json::sanitize_terminal(&raw)
     }
 }
 
@@ -122,6 +126,13 @@ pub struct MinerOpts {
     pub max_batch: u32,
     pub status_secs: u64,
     pub max_seconds: Option<f64>,
+    /// Active steady-state mining duration (excludes CPU cache build, GPU DAG build, and initial shader compilation).
+    pub mine_seconds: Option<f64>,
+    /// Run a fast 1-nonce GPU-vs-CPU known-answer self-check when activating a newly compiled period kernel.
+    pub verify_kernels: bool,
+    pub subgroup_override: Option<bool>,
+    pub pause_mining: Arc<AtomicBool>,
+    pub on_heartbeat: Option<Arc<dyn Fn() + Send + Sync>>,
     /// nonce counter start (random if None)
     pub nonce_seed: Option<u64>,
     pub prefetch: u64,
@@ -136,7 +147,29 @@ pub struct MinerOpts {
 }
 impl Default for MinerOpts {
     fn default() -> Self {
-        MinerOpts { local: 128, opt: true, glslc: None, cache_dir: "cache".into(), synth: None, target_ms: 120, max_batch: 1 << 22, status_secs: 10, max_seconds: None, nonce_seed: None, prefetch: 2, prebuild: Mode::Auto, prebuild_window: 0.10, prebuild_share: 0.08, heap_override: None, headroom: 768 << 20 }
+        MinerOpts {
+            local: 128,
+            opt: true,
+            glslc: None,
+            cache_dir: "cache".into(),
+            synth: None,
+            target_ms: 80,
+            max_batch: 1 << 22,
+            status_secs: 10,
+            max_seconds: None,
+            mine_seconds: None,
+            verify_kernels: true,
+            subgroup_override: None,
+            pause_mining: Arc::new(AtomicBool::new(false)),
+            on_heartbeat: None,
+            nonce_seed: None,
+            prefetch: 2,
+            prebuild: Mode::Auto,
+            prebuild_window: 0.10,
+            prebuild_share: 0.08,
+            heap_override: None,
+            headroom: 768 << 20,
+        }
     }
 }
 impl MinerOpts {
@@ -205,6 +238,15 @@ impl Kernels {
     }
     fn with<R>(&self, period: u64, f: impl FnOnce(&Kernel) -> R) -> Option<R> {
         self.ready.lock().unwrap().get(&period).and_then(|r| r.as_ref().ok()).map(f)
+    }
+    fn replace_kernel(&mut self, period: u64, k: Kernel) {
+        let mut g = self.ready.lock().unwrap();
+        if let Some(Ok(old)) = g.insert(period, Ok(k)) {
+            self.factory.destroy(&old);
+        }
+    }
+    fn set_subgroup_override(&mut self, ov: Option<bool>) {
+        self.factory.subgroup_override = ov;
     }
     fn gc(&mut self, keep_from: u64, keep_to: u64, in_use: &[u64]) {
         let mut g = self.ready.lock().unwrap();
@@ -305,7 +347,8 @@ impl Pre {
         let Some(ctx) = self.ctx.clone() else { return };
         if self.engine.is_none() {
             let layout = Layout::for_device(ctx.dataset_bytes, vk.info.max_storage_buffer_range, vk.info.max_alloc_size);
-            let r = Engine::new(vk.clone(), layout, opts.local, glslc.to_path_buf(), opts.cache_dir.clone(), opts.opt).and_then(|mut e| e.begin_dag(&ctx.cache, None, 8, 30).map(|_| e));
+            let r = Engine::new_with_subgroup(vk.clone(), layout, opts.local, glslc.to_path_buf(), opts.cache_dir.clone(), opts.opt, opts.subgroup_override)
+                .and_then(|mut e| e.begin_dag(&ctx.cache, None, 8, 30).map(|_| e));
             match r {
                 Ok(e) => {
                     // compile the first kernels of the new epoch now, in the background, while the DAG builds
@@ -375,11 +418,47 @@ fn process(es: &EpochState, jctx: &JobCtx, cur: &Option<Arc<JobCtx>>, cands: Vec
     }
 }
 
+pub fn next_nonce_range(counter: u64, en_value: u64, en_bits: u32, want_n: u32, hpg: u32) -> (u64, u32, u64) {
+    let hpg = hpg.max(1);
+    let want_n = (want_n / hpg).max(1) * hpg;
+    if en_bits == 0 || en_bits >= 64 {
+        return (counter, want_n, counter.wrapping_add(want_n as u64));
+    }
+    let mask = u64::MAX >> en_bits;
+    let prefix = en_value << (64 - en_bits);
+    let mut low = counter & mask;
+    let room = (mask - low).saturating_add(1);
+    if room < hpg as u64 {
+        low = 0;
+    }
+    let room = (mask - low).saturating_add(1);
+    let n = if room < want_n as u64 {
+        ((room as u32) / hpg).max(1) * hpg
+    } else {
+        want_n
+    };
+    let next_low = (low.wrapping_add(n as u64)) & mask;
+    (prefix | low, n, next_low)
+}
+
 pub fn run(vk: Arc<Vk>, opts: MinerOpts, jobs: Receiver<Job>, emit: &mut dyn FnMut(Event), stop: Arc<AtomicBool>) -> Result<(), String> {
     let glslc = compile::find_glslc(opts.glslc.as_deref())?;
-    let heap = opts.heap_override.unwrap_or_else(|| vk.info.heaps.iter().map(|h| h.size).max().unwrap_or(0));
-    emit(Event::Log(format!("device {} | glslc {} | local size {} | heap {} MiB | prebuild {:?}", vk.info.name, glslc.display(), opts.local, heap >> 20, opts.prebuild)));
+    let heap = opts.heap_override.unwrap_or_else(|| vk.info.device_heap_bytes());
+    let hpg = opts.local.max(16);
+    let max_batch = effective_max_batch(opts.max_batch, vk.info.max_wg_count[0], hpg);
+    let min_batch = hpg.max(256);
+    emit(Event::Log(format!(
+        "device {} | glslc {} | local size {} | VRAM heap {} MiB | max batch {} | prebuild {:?}",
+        vk.info.name,
+        glslc.display(),
+        opts.local,
+        heap >> 20,
+        max_batch,
+        opts.prebuild
+    )));
     let start = Instant::now();
+    let mut accum_mining_dur = Duration::ZERO;
+    let mut mining_seg_start: Option<Instant> = None;
     let mut state: Option<EpochState> = None;
     let mut pre: Option<Pre> = None;
     let mut pre_done_for: Option<u64> = None;
@@ -388,22 +467,37 @@ pub fn run(vk: Arc<Vk>, opts: MinerOpts, jobs: Receiver<Job>, emit: &mut dyn FnM
     let mut tag_counter = 0u64;
     let mut progs: HashMap<u64, Arc<Program>> = HashMap::new();
     let mut st = Status::default();
-    let mut batch: u32 = 4096;
+    let mut batch: u32 = 4096u32.max(min_batch).min(max_batch);
     let mut counter: u64 = opts.nonce_seed.unwrap_or_else(rand_u64);
     let mut last_status = Instant::now();
     let mut last_hashes = 0u64;
     let mut it = 0usize;
     let mut cur_kernel_period: Option<u64> = None;
     let mut seen_periods: HashSet<u64> = HashSet::new();
+    let mut verified_periods: HashSet<u64> = HashSet::new();
+    let mut seed_cache: Option<(u64, [u8; 32])> = None;
     let mut disconnected = false;
     let mut last_per_ms = 0u64;
+    let status_interval = Duration::from_secs(opts.status_secs.max(1));
+
+    let active_secs = |acc: Duration, seg: Option<Instant>| -> f64 {
+        acc.as_secs_f64() + seg.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0)
+    };
 
     loop {
+        if let Some(hb) = &opts.on_heartbeat {
+            hb();
+        }
         if stop.load(Ordering::Relaxed) {
             break;
         }
         if let Some(ms) = opts.max_seconds {
             if start.elapsed().as_secs_f64() >= ms {
+                break;
+            }
+        }
+        if let Some(ms) = opts.mine_seconds {
+            if active_secs(accum_mining_dur, mining_seg_start) >= ms {
                 break;
             }
         }
@@ -425,18 +519,104 @@ pub fn run(vk: Arc<Vk>, opts: MinerOpts, jobs: Receiver<Job>, emit: &mut dyn FnM
                 }
             }
         }
+
+        // Pause hashing dead jobs while disconnected from pool (preserving live DAG & compiled kernels in VRAM).
+        if opts.pause_mining.load(Ordering::Relaxed) {
+            if let Some(t) = mining_seg_start.take() {
+                accum_mining_dur += t.elapsed();
+            }
+            if let Some(es) = state.as_mut() {
+                for s in 0..2 {
+                    if es.engine.slot_in_flight(s) {
+                        let tag = es.engine.slot_tag(s);
+                        let (_, hd, _) = es.engine.slot_meta(s);
+                        let (c, d) = es.engine.collect(s)?;
+                        st.hashes += hd as u64;
+                        st.dropped_results += d as u64;
+                        if let Some(j) = tags.get(&tag).cloned() {
+                            process(es, &j, &cur, c, &mut st, emit);
+                        }
+                    }
+                }
+            }
+            tags.clear();
+            cur = None;
+            if last_status.elapsed() >= status_interval {
+                st.hashrate = 0.0;
+                st.uptime_s = start.elapsed().as_secs_f64();
+                st.mining_s = active_secs(accum_mining_dur, None);
+                st.steady_hashrate = compute_steady_hashrate(st.hashes, 0, st.uptime_s, st.mining_s);
+                st.avg_hashrate = st.hashes as f64 / st.uptime_s.max(1e-9);
+                last_hashes = st.hashes;
+                last_status = Instant::now();
+                emit(Event::Status(st.clone()));
+            }
+            if disconnected {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        }
+
         let jc = match &cur {
             Some(j) => j.clone(),
             None => {
+                if let Some(t) = mining_seg_start.take() {
+                    accum_mining_dur += t.elapsed();
+                }
                 if disconnected {
                     break;
+                }
+                if last_status.elapsed() >= status_interval {
+                    st.hashrate = 0.0;
+                    st.uptime_s = start.elapsed().as_secs_f64();
+                    st.mining_s = active_secs(accum_mining_dur, None);
+                    st.steady_hashrate = compute_steady_hashrate(st.hashes, 0, st.uptime_s, st.mining_s);
+                    st.avg_hashrate = st.hashes as f64 / st.uptime_s.max(1e-9);
+                    last_hashes = st.hashes;
+                    last_status = Instant::now();
+                    emit(Event::Status(st.clone()));
                 }
                 std::thread::sleep(Duration::from_millis(20));
                 continue;
             }
         };
+
+        // Validate notify height/epoch sanity against seed_hash BEFORE ever freeing a live DAG.
+        if opts.synth.is_none() {
+            if let Err(reason) = crate::stratum::validate_notify_epoch(jc.job.height, jc.job.seed_hash.as_ref(), &mut seed_cache) {
+                emit(Event::Error(format!("dropping invalid job {}: {}", jc.job.id, reason)));
+                cur = None;
+                continue;
+            }
+        }
+
         let want_epoch = opts.epoch_of(jc.job.height);
         if state.as_ref().map(|s| s.epoch) != Some(want_epoch) {
+            if let Some(t) = mining_seg_start.take() {
+                accum_mining_dur += t.elapsed();
+            }
+            let (cache_bytes, dataset_bytes) = opts.sizes(want_epoch);
+            if dataset_bytes.saturating_add(cache_bytes).saturating_add(64 << 20) > heap {
+                let msg = format!(
+                    "epoch {} needs a {:.2} GiB DAG + {:.0} MiB cache but the device-local VRAM heap is {:.2} GiB: this GPU cannot mine epoch {}",
+                    want_epoch,
+                    dataset_bytes as f64 / 1073741824.0,
+                    cache_bytes as f64 / 1048576.0,
+                    heap as f64 / 1073741824.0,
+                    want_epoch
+                );
+                if let Some(live) = &state {
+                    emit(Event::Error(format!(
+                        "ignoring job {} ({}) and retaining live epoch {} DAG",
+                        jc.job.id, msg, live.epoch
+                    )));
+                    cur = None;
+                    continue;
+                }
+                return Err(msg);
+            }
+
             let t0 = Instant::now();
             let mut adopted: Option<EpochState> = None;
             let mut reuse_ctx: Option<Arc<EpochCtx>> = None;
@@ -444,7 +624,6 @@ pub fn run(vk: Arc<Vk>, opts: MinerOpts, jobs: Receiver<Job>, emit: &mut dyn FnM
                 if p.epoch == want_epoch {
                     p.join_cache();
                     if p.dag_done && p.engine.is_some() && p.ctx.is_some() {
-                        // first kernel of the new epoch (normally compiled ahead already)
                         let k = p.kernels.as_mut().unwrap();
                         k.request(jc.period, false);
                         loop {
@@ -468,7 +647,6 @@ pub fn run(vk: Arc<Vk>, opts: MinerOpts, jobs: Receiver<Job>, emit: &mut dyn FnM
             }
             pre_done_for = None;
             if let Some(mut old) = state.take() {
-                // finish what is in flight and validate it against the OLD epoch before it goes away
                 for s in 0..2 {
                     if old.engine.slot_in_flight(s) {
                         let tag = old.engine.slot_tag(s);
@@ -489,10 +667,6 @@ pub fn run(vk: Arc<Vk>, opts: MinerOpts, jobs: Receiver<Job>, emit: &mut dyn FnM
                 state = Some(a);
                 emit(Event::Epoch { epoch: want_epoch, prebuilt: true, stall_ms: t0.elapsed().as_millis() });
             } else {
-                let (cache_bytes, dataset_bytes) = opts.sizes(want_epoch);
-                if dataset_bytes + cache_bytes + (64 << 20) > heap {
-                    return Err(format!("epoch {} needs a {:.2} GiB DAG + {:.0} MiB cache but the largest device memory heap is {:.2} GiB: this GPU cannot mine the current KawPoW epoch", want_epoch, dataset_bytes as f64 / 1073741824.0, cache_bytes as f64 / 1048576.0, heap as f64 / 1073741824.0));
-                }
                 let ctx = match reuse_ctx {
                     Some(c) => c,
                     None => {
@@ -502,17 +676,32 @@ pub fn run(vk: Arc<Vk>, opts: MinerOpts, jobs: Receiver<Job>, emit: &mut dyn FnM
                 };
                 let cache_s = t0.elapsed().as_secs_f64();
                 let layout = Layout::for_device(ctx.dataset_bytes, vk.info.max_storage_buffer_range, vk.info.max_alloc_size);
-                let mut engine = Engine::new(vk.clone(), layout, opts.local, glslc.clone(), opts.cache_dir.clone(), opts.opt)?;
-                let mut logf = |s: String| emit(Event::Log(s));
+                let mut engine = Engine::new_with_subgroup(vk.clone(), layout, opts.local, glslc.clone(), opts.cache_dir.clone(), opts.opt, opts.subgroup_override)?;
+                // Start compiling the first search kernel in the background concurrently with the GPU DAG build.
+                let mut kernels = Kernels::new(engine.factory());
+                kernels.request(jc.period, false);
+                for a in 1..=opts.prefetch {
+                    kernels.request(jc.period + a, true);
+                }
+                let hb = opts.on_heartbeat.clone();
+                let mut logf = |s: String| {
+                    if let Some(h) = &hb {
+                        h();
+                    }
+                    emit(Event::Log(s));
+                };
                 let took = engine.build_dag(&ctx.cache, None, &mut logf)?;
                 emit(Event::Dag { epoch: want_epoch, bytes: ctx.dataset_bytes, chunks: layout.chunks(), seconds: took.as_secs_f64(), cache_seconds: cache_s });
-                let kernels = Kernels::new(engine.factory());
                 state = Some(EpochState { epoch: want_epoch, ctx, engine, kernels });
                 emit(Event::Epoch { epoch: want_epoch, prebuilt: false, stall_ms: t0.elapsed().as_millis() });
             }
             cur_kernel_period = None;
             seen_periods.clear();
+            verified_periods.clear();
+            it = 0;
             st.epoch = want_epoch;
+            last_status = Instant::now();
+            last_hashes = st.hashes;
             continue;
         }
         let es = state.as_mut().unwrap();
@@ -531,7 +720,13 @@ pub fn run(vk: Arc<Vk>, opts: MinerOpts, jobs: Receiver<Job>, emit: &mut dyn FnM
                 Some(Ok(())) => break,
                 Some(Err(e)) => return Err(format!("kernel for period {} failed: {}", period, e)),
                 None => {
+                    if let Some(t) = mining_seg_start.take() {
+                        accum_mining_dur += t.elapsed();
+                    }
                     stalled = true;
+                    if let Some(hb) = &opts.on_heartbeat {
+                        hb();
+                    }
                     if stop.load(Ordering::Relaxed) {
                         break;
                     }
@@ -563,6 +758,7 @@ pub fn run(vk: Arc<Vk>, opts: MinerOpts, jobs: Receiver<Job>, emit: &mut dyn FnM
 
         // ---- dispatch (alternate slots) ----
         let s = it % 2;
+        let was_pipelined = it >= 3 && es.engine.slot_in_flight(1 - s);
         it += 1;
         if es.engine.slot_in_flight(s) {
             let tag = es.engine.slot_tag(s);
@@ -571,13 +767,13 @@ pub fn run(vk: Arc<Vk>, opts: MinerOpts, jobs: Receiver<Job>, emit: &mut dyn FnM
             let dt = submitted.elapsed();
             st.hashes += hashes_done as u64;
             st.dropped_results += dropped as u64;
-            // dt covers this slot plus waiting behind the other one: kernel time is about half
-            let per = dt.as_millis() as u64 / 2;
+            // When pipelined behind the other slot, dt covers both batches; on the first unpipelined slot dt is 1 batch.
+            let per = if was_pipelined { dt.as_millis() as u64 / 2 } else { dt.as_millis() as u64 };
             last_per_ms = per;
-            if per < opts.target_ms / 2 && batch < opts.max_batch {
-                batch = (batch * 2).min(opts.max_batch);
-            } else if per > opts.target_ms * 2 && batch > 256 {
-                batch = (batch / 2).max(256);
+            if per < opts.target_ms / 2 && batch < max_batch {
+                batch = (batch.saturating_mul(2)).min(max_batch);
+            } else if per > opts.target_ms * 2 && batch > min_batch {
+                batch = (batch / 2).max(min_batch);
             }
             if let Some(jctx) = tags.get(&tag).cloned() {
                 process(es, &jctx, &cur, cands, &mut st, emit);
@@ -587,19 +783,42 @@ pub fn run(vk: Arc<Vk>, opts: MinerOpts, jobs: Receiver<Job>, emit: &mut dyn FnM
                 tags.retain(|t, _| live.contains(t) || *t + 6 >= tag_counter);
             }
         }
+
+        // Fast 1-nonce GPU-vs-CPU known-answer self-check once per newly activated period kernel (slot `s` is now idle).
+        if opts.verify_kernels && verified_periods.insert(period) {
+            let kat_res = es
+                .kernels
+                .with(period, |k| (k.subgroup_shuffle, es.engine.verify_kernel_kat(s, k, &jc.prog, &es.ctx)))
+                .unwrap();
+            match kat_res {
+                (_, Ok(_)) => {}
+                (true, Err(e)) if opts.subgroup_override.is_none() => {
+                    emit(Event::Error(format!(
+                        "{}; falling back to shared-memory search kernel",
+                        e
+                    )));
+                    let fallback_k = es.engine.factory().build_with_shuffle(period, false)?;
+                    es.engine.verify_kernel_kat(s, &fallback_k, &jc.prog, &es.ctx)?;
+                    es.kernels.set_subgroup_override(Some(false));
+                    es.kernels.replace_kernel(period, fallback_k);
+                }
+                (_, Err(e)) => return Err(e),
+            }
+        }
+
+        // Start (or resume) the steady-state mining clock once setup & KAT are complete.
+        if mining_seg_start.is_none() {
+            mining_seg_start = Some(Instant::now());
+            last_status = Instant::now();
+            last_hashes = st.hashes;
+        }
+
         // new work
         tag_counter += 1;
         tags.insert(tag_counter, jc.clone());
-        let nonce = if jc.job.en_bits == 0 {
-            counter
-        } else {
-            let mask = if jc.job.en_bits >= 64 { 0 } else { u64::MAX >> jc.job.en_bits };
-            (jc.job.en_value << (64 - jc.job.en_bits)) | (counter & mask)
-        };
-        counter = counter.wrapping_add(batch as u64);
+        let (nonce, n, next_counter) = next_nonce_range(counter, jc.job.en_value, jc.job.en_bits, batch, hpg);
+        counter = next_counter;
         let sj = SearchJob { header_words: header_words(&jc.job.header_hash), t0: target_words(&jc.job.target).0, t1: target_words(&jc.job.target).1 };
-        let hpg = opts.local / 16;
-        let n = (batch / hpg).max(1) * hpg;
         let sub = es.kernels.with(period, |k| es.engine.submit(s, k, &sj, nonce, n, tag_counter)).unwrap();
         sub?;
         st.batch = n;
@@ -621,11 +840,13 @@ pub fn run(vk: Arc<Vk>, opts: MinerOpts, jobs: Receiver<Job>, emit: &mut dyn FnM
             p.tick(&vk, &opts, &glslc, Duration::from_millis(last_per_ms), emit);
         }
 
-        if last_status.elapsed() >= Duration::from_secs(opts.status_secs) {
+        if last_status.elapsed() >= status_interval {
             let el = last_status.elapsed().as_secs_f64();
-            st.hashrate = (st.hashes - last_hashes) as f64 / el;
+            st.hashrate = (st.hashes - last_hashes) as f64 / el.max(1e-9);
             st.uptime_s = start.elapsed().as_secs_f64();
-            st.avg_hashrate = st.hashes as f64 / st.uptime_s;
+            st.mining_s = active_secs(accum_mining_dur, mining_seg_start);
+            st.steady_hashrate = compute_steady_hashrate(st.hashes, 0, st.uptime_s, st.mining_s);
+            st.avg_hashrate = st.hashes as f64 / st.uptime_s.max(1e-9);
             last_hashes = st.hashes;
             last_status = Instant::now();
             emit(Event::Status(st.clone()));
@@ -637,13 +858,82 @@ pub fn run(vk: Arc<Vk>, opts: MinerOpts, jobs: Receiver<Job>, emit: &mut dyn FnM
     // drain
     if let Some(mut es) = state.take() {
         for s in 0..2 {
-            if let Ok((_, _)) = es.engine.collect(s) {}
+            if es.engine.slot_in_flight(s) {
+                let tag = es.engine.slot_tag(s);
+                let (_, hd, _) = es.engine.slot_meta(s);
+                if let Ok((c, d)) = es.engine.collect(s) {
+                    st.hashes += hd as u64;
+                    st.dropped_results += d as u64;
+                    if let Some(jctx) = tags.get(&tag).cloned() {
+                        process(&es, &jctx, &cur, c, &mut st, emit);
+                    }
+                }
+            }
+        }
+        if let Some(t) = mining_seg_start.take() {
+            accum_mining_dur += t.elapsed();
         }
         st.uptime_s = start.elapsed().as_secs_f64();
+        st.mining_s = accum_mining_dur.as_secs_f64();
+        st.steady_hashrate = compute_steady_hashrate(st.hashes, 0, st.uptime_s, st.mining_s);
         st.avg_hashrate = st.hashes as f64 / st.uptime_s.max(1e-9);
-        st.hashrate = st.avg_hashrate;
+        st.hashrate = if st.steady_hashrate > 0.0 { st.steady_hashrate } else { st.avg_hashrate };
         emit(Event::Status(st.clone()));
         es.kernels.shutdown();
     }
     Ok(())
+}
+
+pub fn effective_max_batch(opts_max_batch: u32, max_wg_count_x: u32, hpg: u32) -> u32 {
+    let hpg = hpg.max(1);
+    let wg_cap = if max_wg_count_x == 0 { 65535 } else { max_wg_count_x };
+    let hw_max = (wg_cap as u64).saturating_mul(hpg as u64).min(u32::MAX as u64) as u32;
+    let raw = opts_max_batch.min(hw_max).max(hpg);
+    (raw / hpg) * hpg
+}
+
+pub fn compute_steady_hashrate(total_hashes: u64, hashes_at_ready: u64, _total_uptime_s: f64, active_mining_s: f64) -> f64 {
+    if active_mining_s <= 1e-6 {
+        return 0.0;
+    }
+    total_hashes.saturating_sub(hashes_at_ready) as f64 / active_mining_s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_text_strips_injected_newlines_and_ansi_escapes() {
+        let ev = Event::Log("share REJECTED: bad\n25.000 MH/s\r\x1b[2J".into());
+        let txt = ev.text();
+        assert!(!txt.contains('\n') && !txt.contains('\r') && !txt.contains('\x1b'), "Event::text must sanitize control chars: {:?}", txt);
+    }
+
+    #[test]
+    fn effective_max_batch_clamps_to_max_compute_workgroup_count() {
+        let clamped = effective_max_batch(1 << 22, 65535, 8);
+        assert!(clamped / 8 <= 65535, "clamped batch {} exceeds 65535 groups at hpg=8", clamped);
+        assert_eq!(clamped % 8, 0);
+    }
+
+    #[test]
+    fn steady_hashrate_excludes_dag_and_shader_setup_seconds() {
+        // Suppose 40s DAG+compile setup, then 20s active mining producing 20,000,000 hashes (1.0 MH/s steady vs 0.333 MH/s wall)
+        let steady = compute_steady_hashrate(20_000_000, 0, 60.0, 20.0);
+        assert!((steady - 1_000_000.0).abs() < 1.0, "steady hashrate must exclude setup time, got {}", steady);
+    }
+
+    #[test]
+    fn extranonce_range_never_carries_across_prefix_boundary() {
+        for en_bits in [8u32, 16, 24, 32] {
+            let prefix_val = 0xAAu64;
+            let mask = u64::MAX >> en_bits;
+            let (start, n, _) = next_nonce_range(mask - 40, prefix_val, en_bits, 4096, 128);
+            let hi_prefix = start >> (64 - en_bits);
+            let end_prefix = (start + n as u64 - 1) >> (64 - en_bits);
+            assert_eq!(hi_prefix, prefix_val);
+            assert_eq!(end_prefix, prefix_val, "batch crossed extranonce prefix for en_bits={}", en_bits);
+        }
+    }
 }

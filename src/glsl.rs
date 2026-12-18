@@ -63,8 +63,10 @@ pub struct SearchParams {
     pub subgroup_shuffle: bool,
 }
 impl SearchParams {
+    /// One invocation owns one nonce (initial & final keccak_f800 execute once per hash with all 16 lanes active;
+    /// the 16-lane group cooperates across h = 0..15 in the inner ProgPoW loop).
     pub fn hashes_per_group(&self) -> u32 {
-        self.local_size / 16
+        self.local_size
     }
 }
 
@@ -189,14 +191,14 @@ pub fn program_body(p: &Program) -> String {
 }
 
 pub fn search_shader(p: &Program, sp: &SearchParams) -> String {
-    let hpg = sp.hashes_per_group();
+    let teams = sp.local_size / 16;
     let nch = sp.layout.chunks();
     let ds = (sp.layout.dataset_bytes / 256) as u32;
     let modulus = 64u32.wrapping_mul(ds) / 64; // go-quai: 64*datasetSize/(lanes*dagLoads) in uint32
     let mut s = String::with_capacity(64 * 1024);
     let _ = writeln!(s, "#version 450\n// KawPoW search kernel, period {} (generated, subgroup_shuffle={})", p.period, sp.subgroup_shuffle);
     if sp.subgroup_shuffle {
-        s.push_str("#extension GL_KHR_shader_subgroup_shuffle : require\n#extension GL_KHR_shader_subgroup_shuffle_relative : require\n");
+        s.push_str("#extension GL_KHR_shader_subgroup_basic : require\n#extension GL_KHR_shader_subgroup_shuffle : require\n#extension GL_KHR_shader_subgroup_shuffle_relative : require\n");
     }
     let _ = writeln!(s, "layout(local_size_x = {}) in;", sp.local_size);
     s.push_str("layout(std430, set=0, binding=0) buffer Out { uint count; uint data[]; } outb;\n");
@@ -205,10 +207,14 @@ pub fn search_shader(p: &Program, sp: &SearchParams) -> String {
     }
     s.push_str("layout(push_constant) uniform PC { uint hh[8]; uint nonce_lo; uint nonce_hi; uint t0; uint t1; } pc;\n");
     if sp.subgroup_shuffle {
-        // Exact 16,384 bytes (16.000 KiB) shared memory per workgroup: unlocks 3 WGs/SM on 48 KiB NVIDIA SMs (+50% occupancy) and 4 WGs/CU on 64 KiB AMD RDNA CUs (+33% occupancy).
+        // Exact 16,384 bytes (16.000 KiB) shared memory per workgroup (sh_cdag only).
         let _ = writeln!(s, "shared uint sh_cdag[{}];", CDAG_WORDS);
     } else {
-        let _ = writeln!(s, "shared uint sh_cdag[{}];\nshared uint sh_m0[2][{}];\nshared uint sh_lr[{}];", CDAG_WORDS, hpg, sp.local_size);
+        let _ = writeln!(
+            s,
+            "shared uint sh_cdag[{}];\nshared uint sh_m0[2][{}];\nshared uint sh_lr[{}];\nshared uint sh_s0[{}];\nshared uint sh_s1[{}];",
+            CDAG_WORDS, teams, sp.local_size, sp.local_size, sp.local_size
+        );
     }
     let _ = writeln!(s, "const uint ROWS_MOD = {}u;\nconst uint MAXR = {}u;", modulus, MAX_RESULTS);
     s.push_str(&FastMod::new(modulus).emit_glsl("fast_mod_rows"));
@@ -236,39 +242,41 @@ uint bswap(uint x) { return ((x & 0xffu) << 24) | ((x & 0xff00u) << 8) | ((x >> 
         s.push_str("  }\n  return uvec4(0u);\n}\n");
     }
     s.push_str("void main() {\n  uint lid = gl_LocalInvocationID.x;\n");
-    let _ = writeln!(s, "  uint hid = lid >> 4u; uint lane = lid & 15u;\n  uint ghash = gl_WorkGroupID.x * {}u + hid;", hpg);
+    let _ = writeln!(s, "  uint gid = gl_WorkGroupID.x * {}u + lid;", sp.local_size);
     let _ = writeln!(s, "  for (uint i = lid; i < {}u; i += {}u) {{ uvec4 v = dag0.d[i]; sh_cdag[4u*i] = v.x; sh_cdag[4u*i+1u] = v.y; sh_cdag[4u*i+2u] = v.z; sh_cdag[4u*i+3u] = v.w; }}", CDAG_WORDS / 4, sp.local_size);
-    s.push_str("  uint nlo = pc.nonce_lo + ghash; uint nhi = pc.nonce_hi + (nlo < ghash ? 1u : 0u);\n  uint st[25];\n  for (int i = 0; i < 8; i++) st[i] = pc.hh[i];\n  st[8] = nlo; st[9] = nhi;\n");
+    s.push_str("  uint nlo = pc.nonce_lo + gid; uint nhi = pc.nonce_hi + (nlo < gid ? 1u : 0u);\n  uint st0, st1, st2, st3, st4, st5, st6, st7;\n  {\n    uint st[25];\n    for (int i = 0; i < 8; i++) st[i] = pc.hh[i];\n    st[8] = nlo; st[9] = nhi;\n");
     for i in 10..25 {
-        let _ = writeln!(s, "  st[{}] = {}u;", i, RAVENCOIN_KAWPOW[i - 10]);
+        let _ = writeln!(s, "    st[{}] = {}u;", i, RAVENCOIN_KAWPOW[i - 10]);
     }
-    s.push_str("  keccak_f800(st);\n  uint h0 = 0x811c9dc5u;\n  uint z = fnv1a(h0, st[0]); h0 = z;\n  uint w = fnv1a(h0, st[1]); h0 = w;\n  uint jsr = fnv1a(h0, lane); h0 = jsr;\n  uint jcong = fnv1a(h0, lane);\n");
-    for i in 0..32 {
-        let _ = writeln!(s, "  uint m{i} = kiss99(z, w, jsr, jcong);", i = i);
-    }
-    s.push_str("  memoryBarrierShared(); barrier();\n  for (uint loop = 0u; loop < 64u; loop++) {\n");
+    s.push_str("    keccak_f800(st);\n    st0 = st[0]; st1 = st[1]; st2 = st[2]; st3 = st[3];\n    st4 = st[4]; st5 = st[5]; st6 = st[6]; st7 = st[7];\n  }\n  uint res[8];\n  for (int i = 0; i < 8; i++) res[i] = 0u;\n");
     if sp.subgroup_shuffle {
-        s.push_str("    uint m0_b = subgroupShuffle(m0, (gl_SubgroupInvocationID & ~15u) | (loop & 15u));\n    uint g = fast_mod_rows(m0_b);\n    uvec4 dg = fetch(g, (lane ^ loop) & 15u);\n");
+        s.push_str("  uint sgb = gl_SubgroupInvocationID & ~15u;\n  uint lane = gl_SubgroupInvocationID & 15u;\n  memoryBarrierShared(); barrier();\n  for (uint h = 0u; h < 16u; h++) {\n    uint hs0 = subgroupShuffle(st0, sgb | h);\n    uint hs1 = subgroupShuffle(st1, sgb | h);\n");
     } else {
-        s.push_str("    if (lane == (loop & 15u)) sh_m0[loop & 1u][hid] = m0;\n    memoryBarrierShared(); barrier();\n");
-        s.push_str("    uint g = fast_mod_rows(sh_m0[loop & 1u][hid]);\n    uvec4 dg = fetch(g, (lane ^ loop) & 15u);\n");
+        s.push_str("  uint hid = lid >> 4u;\n  uint lane = lid & 15u;\n  sh_s0[lid] = st0; sh_s1[lid] = st1;\n  memoryBarrierShared(); barrier();\n  for (uint h = 0u; h < 16u; h++) {\n    uint hs0 = sh_s0[(hid << 4u) + h];\n    uint hs1 = sh_s1[(hid << 4u) + h];\n");
+    }
+    s.push_str("    uint h0 = 0x811c9dc5u;\n    uint z = fnv1a(h0, hs0); h0 = z;\n    uint w = fnv1a(h0, hs1); h0 = w;\n    uint jsr = fnv1a(h0, lane); h0 = jsr;\n    uint jcong = fnv1a(h0, lane);\n");
+    for i in 0..32 {
+        let _ = writeln!(s, "    uint m{i} = kiss99(z, w, jsr, jcong);", i = i);
+    }
+    s.push_str("    for (uint loop = 0u; loop < 64u; loop++) {\n");
+    if sp.subgroup_shuffle {
+        s.push_str("      uint m0_b = subgroupShuffle(m0, sgb | (loop & 15u));\n      uint g = fast_mod_rows(m0_b);\n      uvec4 dg = fetch(g, (lane ^ loop) & 15u);\n");
+    } else {
+        s.push_str("      if (lane == (loop & 15u)) sh_m0[loop & 1u][hid] = m0;\n      memoryBarrierShared(); barrier();\n");
+        s.push_str("      uint g = fast_mod_rows(sh_m0[loop & 1u][hid]);\n      uvec4 dg = fetch(g, (lane ^ loop) & 15u);\n");
     }
     s.push_str(&program_body(p));
-    s.push_str("  }\n  uint lr = 0x811c9dc5u;\n");
+    s.push_str("    }\n    uint lr = 0x811c9dc5u;\n");
     for i in 0..32 {
-        let _ = writeln!(s, "  lr = fnv1a(lr, m{});", i);
+        let _ = writeln!(s, "    lr = fnv1a(lr, m{});", i);
     }
     if sp.subgroup_shuffle {
-        // Subgroup-convergent final reduction across the 16-lane hash group (zero shared memory, zero post-loop barrier).
-        s.push_str("  uint sgb = gl_SubgroupInvocationID & ~15u;\n  uint lr_pair = fnv1a(fnv1a(0x811c9dc5u, lr), subgroupShuffleXor(lr, 8u));\n  uint res[8];\n");
-        for i in 0..8 {
-            let _ = writeln!(s, "  res[{i}] = subgroupShuffle(lr_pair, sgb + {i}u);");
-        }
-        s.push_str("  if (lane == 0u) {\n    uint fin[25];\n    for (int i = 0; i < 8; i++) fin[i] = st[i];\n    for (uint i = 0u; i < 8u; i++) fin[8u + i] = res[i];\n");
+        // Subgroup-convergent reduction across the 16-lane team (zero extra shared memory, zero barriers inside loop).
+        s.push_str("    uint lr_pair = fnv1a(fnv1a(0x811c9dc5u, lr), subgroupShuffleXor(lr, 8u));\n    for (uint i = 0u; i < 8u; i++) {\n      uint r_i = subgroupShuffle(lr_pair, sgb + i);\n      if (lane == h) res[i] = r_i;\n    }\n  }\n");
     } else {
-        s.push_str("  sh_lr[lid] = lr;\n  memoryBarrierShared(); barrier();\n  if (lane == 0u) {\n    uint base = hid * 16u;\n    uint fin[25];\n    uint res[8];\n    for (int i = 0; i < 8; i++) fin[i] = st[i];\n");
-        s.push_str("    for (uint i = 0u; i < 8u; i++) { res[i] = fnv1a(fnv1a(0x811c9dc5u, sh_lr[base + i]), sh_lr[base + i + 8u]); fin[8u + i] = res[i]; }\n");
+        s.push_str("    sh_lr[lid] = lr;\n    memoryBarrierShared(); barrier();\n    if (lane == h) {\n      uint base = hid * 16u;\n      for (uint i = 0u; i < 8u; i++) res[i] = fnv1a(fnv1a(0x811c9dc5u, sh_lr[base + i]), sh_lr[base + i + 8u]);\n    }\n    memoryBarrierShared(); barrier();\n  }\n");
     }
+    s.push_str("  {\n    uint fin[25];\n    fin[0] = st0; fin[1] = st1; fin[2] = st2; fin[3] = st3;\n    fin[4] = st4; fin[5] = st5; fin[6] = st6; fin[7] = st7;\n    for (uint i = 0u; i < 8u; i++) fin[8u + i] = res[i];\n");
     for i in 16..25 {
         let _ = writeln!(s, "    fin[{}] = {}u;", i, RAVENCOIN_KAWPOW[i - 16]);
     }

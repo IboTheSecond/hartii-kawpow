@@ -2,6 +2,8 @@
 use crate::keccak::{keccak256, keccak512_64, keccak_f1600};
 
 pub const EPOCH_LENGTH: u64 = 7500;
+/// Hard ceiling on epoch index in size calculations so malformed notify heights never wrap u64 or spin in trial division.
+pub const MAX_EPOCH: u64 = 4096;
 const DATASET_INIT: u64 = 1 << 30;
 const DATASET_GROWTH: u64 = 1 << 23;
 const CACHE_INIT: u64 = 1 << 24;
@@ -19,7 +21,7 @@ fn is_prime(n: u64) -> bool {
         return n == 2;
     }
     let mut i = 3u64;
-    while i * i <= n {
+    while i <= n / i {
         if n % i == 0 {
             return false;
         }
@@ -32,6 +34,9 @@ pub fn epoch_of(height: u64) -> u64 {
 }
 /// Cache size in bytes (highest prime-row-count below the linear threshold).
 pub fn cache_size(epoch: u64) -> u64 {
+    if epoch > MAX_EPOCH {
+        return u64::MAX / 4;
+    }
     let mut size = CACHE_INIT + CACHE_GROWTH * epoch - HASH_BYTES;
     while !is_prime(size / HASH_BYTES) {
         size -= 2 * HASH_BYTES;
@@ -40,6 +45,9 @@ pub fn cache_size(epoch: u64) -> u64 {
 }
 /// Full DAG size in bytes.
 pub fn dataset_size(epoch: u64) -> u64 {
+    if epoch > MAX_EPOCH {
+        return u64::MAX / 4;
+    }
     let mut size = DATASET_INIT + DATASET_GROWTH * epoch - MIX_BYTES;
     while !is_prime(size / MIX_BYTES) {
         size -= 2 * MIX_BYTES;
@@ -177,5 +185,11 @@ mod tests {
         assert_eq!(cache_size(1), 16907456);
         assert_eq!(dataset_size(0), 1073739904);
         assert_eq!(dataset_size(1), 1082130304);
+    }
+    #[test]
+    fn overflow_epoch_does_not_wrap_to_small_dag() {
+        let huge_epoch = std::hint::black_box(1u64 << 47);
+        assert!(dataset_size(huge_epoch) > dataset_size(1866), "huge epoch must not wrap around to epoch-0 1 GiB");
+        assert!(cache_size(huge_epoch) > cache_size(1866), "huge epoch cache must not wrap around to 16 MiB");
     }
 }

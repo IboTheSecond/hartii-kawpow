@@ -61,6 +61,10 @@ unsafe fn open_vulkan_loader() -> Result<(*mut c_void, *const c_void), String> {
 }
 
 pub const SUCCESS: i32 = 0;
+pub const TIMEOUT: i32 = 2;
+pub const ERR_OUT_OF_HOST_MEMORY: i32 = -1;
+pub const ERR_OUT_OF_DEVICE_MEMORY: i32 = -2;
+pub const ERR_DEVICE_LOST: i32 = -4;
 pub const ST_APPLICATION_INFO: u32 = 0;
 pub const ST_INSTANCE_CREATE_INFO: u32 = 1;
 pub const ST_DEVICE_QUEUE_CREATE_INFO: u32 = 2;
@@ -82,8 +86,13 @@ pub const ST_COMMAND_POOL_CREATE_INFO: u32 = 39;
 pub const ST_COMMAND_BUFFER_ALLOCATE_INFO: u32 = 40;
 pub const ST_COMMAND_BUFFER_BEGIN_INFO: u32 = 42;
 pub const ST_MEMORY_BARRIER: u32 = 46;
+pub const ST_PHYSICAL_DEVICE_FEATURES_2: u32 = 1000059000;
 pub const ST_PHYSICAL_DEVICE_PROPERTIES_2: u32 = 1000059001;
 pub const ST_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES: u32 = 1000168000;
+pub const ST_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES: u32 = 1000225000;
+pub const ST_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO: u32 = 1000225001;
+pub const ST_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES: u32 = 1000225002;
+pub const PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT: u32 = 0x2;
 
 pub const BUF_STORAGE: u32 = 0x20;
 pub const BUF_TRANSFER_SRC: u32 = 0x1;
@@ -356,6 +365,42 @@ struct SubgroupProps {
     quadOperationsInAllStages: u32,
 }
 const ST_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES: u32 = 1000094000;
+
+#[repr(C)]
+struct SubgroupSizeControlProps {
+    sType: u32,
+    pNext: *mut c_void,
+    minSubgroupSize: u32,
+    maxSubgroupSize: u32,
+    maxComputeWorkgroupSubgroups: u32,
+    requiredSubgroupSizeStages: u32,
+}
+
+#[repr(C)]
+struct SubgroupSizeControlFeatures {
+    sType: u32,
+    pNext: *mut c_void,
+    subgroupSizeControl: u32,
+    computeFullSubgroups: u32,
+}
+
+#[repr(C)]
+pub struct PipelineShaderStageRequiredSubgroupSizeCreateInfo {
+    pub sType: u32,
+    pub pNext: *const c_void,
+    pub requiredSubgroupSize: u32,
+}
+
+#[repr(C)]
+struct PhysFeatures2 {
+    sType: u32,
+    pNext: *mut c_void,
+    features: [u32; 55],
+}
+
+#[repr(C, align(8))]
+struct AlignedBytes<const N: usize>([u8; N]);
+
 #[repr(C)]
 pub struct PhysProps2 {
     pub sType: u32,
@@ -409,9 +454,11 @@ device_fns! {
     CreateComputePipelines: fn(d: usize, cache: Handle, n: u32, ci: *const ComputePipelineCreateInfo, a: *const c_void, p: *mut Handle) -> VkResult,
     DestroyPipeline: fn(d: usize, p: Handle, a: *const c_void) -> (),
     CreateDescriptorPool: fn(d: usize, ci: *const DescriptorPoolCreateInfo, a: *const c_void, p: *mut Handle) -> VkResult,
+    DestroyDescriptorPool: fn(d: usize, p: Handle, a: *const c_void) -> (),
     AllocateDescriptorSets: fn(d: usize, ai: *const DescriptorSetAllocateInfo, s: *mut Handle) -> VkResult,
     UpdateDescriptorSets: fn(d: usize, nw: u32, w: *const WriteDescriptorSet, nc: u32, c: *const c_void) -> (),
     CreateCommandPool: fn(d: usize, ci: *const CommandPoolCreateInfo, a: *const c_void, p: *mut Handle) -> VkResult,
+    DestroyCommandPool: fn(d: usize, p: Handle, a: *const c_void) -> (),
     AllocateCommandBuffers: fn(d: usize, ai: *const CommandBufferAllocateInfo, cb: *mut usize) -> VkResult,
     ResetCommandBuffer: fn(cb: usize, flags: u32) -> VkResult,
     BeginCommandBuffer: fn(cb: usize, bi: *const CommandBufferBeginInfo) -> VkResult,
@@ -424,12 +471,14 @@ device_fns! {
     CmdCopyBuffer: fn(cb: usize, s: Handle, d: Handle, n: u32, r: *const BufferCopy) -> (),
     CmdPipelineBarrier: fn(cb: usize, src: u32, dst: u32, dep: u32, nm: u32, m: *const MemoryBarrier, nb: u32, b: *const c_void, ni: u32, i: *const c_void) -> (),
     CreateFence: fn(d: usize, ci: *const FenceCreateInfo, a: *const c_void, f: *mut Handle) -> VkResult,
+    DestroyFence: fn(d: usize, f: Handle, a: *const c_void) -> (),
     WaitForFences: fn(d: usize, n: u32, f: *const Handle, all: u32, timeout: u64) -> VkResult,
     ResetFences: fn(d: usize, n: u32, f: *const Handle) -> VkResult,
     QueueSubmit: fn(q: usize, n: u32, si: *const SubmitInfo, f: Handle) -> VkResult,
     QueueWaitIdle: fn(q: usize) -> VkResult,
     DeviceWaitIdle: fn(d: usize) -> VkResult,
     CreateQueryPool: fn(d: usize, ci: *const QueryPoolCreateInfo, a: *const c_void, p: *mut Handle) -> VkResult,
+    DestroyQueryPool: fn(d: usize, p: Handle, a: *const c_void) -> (),
     CmdResetQueryPool: fn(cb: usize, p: Handle, first: u32, n: u32) -> (),
     CmdWriteTimestamp: fn(cb: usize, stage: u32, p: Handle, q: u32) -> (),
     GetQueryPoolResults: fn(d: usize, p: Handle, first: u32, n: u32, size: usize, data: *mut c_void, stride: u64, flags: u32) -> VkResult,
@@ -451,6 +500,7 @@ pub struct DeviceInfo {
     pub api_version: u32,
     pub max_storage_buffer_range: u32,
     pub max_compute_shared: u32,
+    pub max_wg_count: [u32; 3],
     pub max_wg_invocations: u32,
     pub max_wg_size: [u32; 3],
     pub max_push_constants: u32,
@@ -460,6 +510,16 @@ pub struct DeviceInfo {
     pub timestamp_period: f32,
     pub subgroup_size: u32,
     pub subgroup_shuffle: bool,
+    pub subgroup_shuffle_capable: bool,
+    pub subgroup_size_control: bool,
+    pub min_subgroup_size: u32,
+    pub max_subgroup_size: u32,
+}
+
+impl DeviceInfo {
+    pub fn device_heap_bytes(&self) -> u64 {
+        device_local_heap_bytes(&self.heaps, &self.mem_types)
+    }
 }
 
 pub struct Buf {
@@ -487,8 +547,19 @@ pub struct Vk {
 unsafe impl Send for Vk {}
 unsafe impl Sync for Vk {}
 
+pub fn format_vk_result(r: VkResult) -> String {
+    match r {
+        SUCCESS => "VK_SUCCESS (0)".into(),
+        TIMEOUT => "timeout (VkResult 2)".into(),
+        ERR_OUT_OF_HOST_MEMORY => "out of host memory (VkResult -1)".into(),
+        ERR_OUT_OF_DEVICE_MEMORY => "out of device memory (VkResult -2)".into(),
+        ERR_DEVICE_LOST => "GPU device lost (VkResult -4, driver reset/TDR)".into(),
+        _ => format!("VkResult {}", r),
+    }
+}
+
 pub fn check(r: VkResult, what: &str) -> Result<(), String> {
-    if r == SUCCESS { Ok(()) } else { Err(format!("{} failed: VkResult {}", what, r)) }
+    if r == SUCCESS { Ok(()) } else { Err(format!("{} failed: {}", what, format_vk_result(r))) }
 }
 fn u32_at(b: &[u8], off: usize) -> u32 {
     u32::from_le_bytes(b[off..off + 4].try_into().unwrap())
@@ -512,6 +583,17 @@ impl Vk {
                 }};
             }
             let create_instance = g!(0usize, "vkCreateInstance", unsafe extern "system" fn(*const InstanceCreateInfo, *const c_void, *mut usize) -> i32);
+            let vk_1_1 = (1u32 << 22) | (1u32 << 12);
+            let vk_1_3 = (1u32 << 22) | (3u32 << 12);
+            let mut inst_api = vk_1_1;
+            let enum_ver_ptr = gipa(0, c"vkEnumerateInstanceVersion".as_ptr());
+            if !enum_ver_ptr.is_null() {
+                let enum_ver: unsafe extern "system" fn(*mut u32) -> i32 = std::mem::transmute(enum_ver_ptr);
+                let mut supported = 0u32;
+                if enum_ver(&mut supported) == SUCCESS && (supported >> 12) >= (vk_1_3 >> 12) {
+                    inst_api = vk_1_3;
+                }
+            }
             let app = ApplicationInfo {
                 sType: ST_APPLICATION_INFO,
                 pNext: null(),
@@ -519,7 +601,7 @@ impl Vk {
                 applicationVersion: 1,
                 pEngineName: c"hartii".as_ptr(),
                 engineVersion: 1,
-                apiVersion: (1 << 22) | (1 << 12), // 1.1
+                apiVersion: inst_api,
             };
             let ici = InstanceCreateInfo {
                 sType: ST_INSTANCE_CREATE_INFO,
@@ -536,6 +618,7 @@ impl Vk {
             let enum_pd = g!(instance, "vkEnumeratePhysicalDevices", unsafe extern "system" fn(usize, *mut u32, *mut usize) -> i32);
             let get_props = g!(instance, "vkGetPhysicalDeviceProperties", unsafe extern "system" fn(usize, *mut u8));
             let get_props2 = g!(instance, "vkGetPhysicalDeviceProperties2", unsafe extern "system" fn(usize, *mut PhysProps2));
+            let get_feat2_ptr = gipa(instance, c"vkGetPhysicalDeviceFeatures2".as_ptr());
             let get_memprops = g!(instance, "vkGetPhysicalDeviceMemoryProperties", unsafe extern "system" fn(usize, *mut u8));
             let get_qfp = g!(instance, "vkGetPhysicalDeviceQueueFamilyProperties", unsafe extern "system" fn(usize, *mut u32, *mut QueueFamilyProperties));
             let create_device = g!(instance, "vkCreateDevice", unsafe extern "system" fn(usize, *const DeviceCreateInfo, *const c_void, *mut usize) -> i32);
@@ -550,42 +633,86 @@ impl Vk {
             check(enum_pd(instance, &mut n, pds.as_mut_ptr()), "vkEnumeratePhysicalDevices")?;
             let phys = *pds.get(want).ok_or_else(|| format!("GPU index {} out of range ({} devices)", want, n))?;
 
-            let mut props = [0u8; 824];
-            get_props(phys, props.as_mut_ptr());
-            let name_bytes = &props[20..276];
+            let mut props = AlignedBytes([0u8; 824]);
+            get_props(phys, props.0.as_mut_ptr());
+            let dev_api = u32_at(&props.0, 0);
+            if (dev_api >> 12) < (vk_1_1 >> 12) {
+                return Err(format!("GPU requires Vulkan 1.1+, reported {}.{}", dev_api >> 22, (dev_api >> 12) & 0x3ff));
+            }
+            let name_bytes = &props.0[20..276];
             let name = CStr::from_bytes_until_nul(name_bytes).map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
             let lim = 296usize;
-            let mut m3 = MaintenanceProps3 { sType: ST_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES, pNext: null_mut(), maxPerSetDescriptors: 0, maxMemoryAllocationSize: 0 };
+            let can_query_1_3 = inst_api >= vk_1_3 && (dev_api >> 12) >= (vk_1_3 >> 12);
+            let mut sg_ctl = SubgroupSizeControlProps {
+                sType: ST_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES,
+                pNext: null_mut(),
+                minSubgroupSize: 0,
+                maxSubgroupSize: 0,
+                maxComputeWorkgroupSubgroups: 0,
+                requiredSubgroupSizeStages: 0,
+            };
+            let mut m3 = MaintenanceProps3 {
+                sType: ST_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES,
+                pNext: if can_query_1_3 { &mut sg_ctl as *mut _ as *mut c_void } else { null_mut() },
+                maxPerSetDescriptors: 0,
+                maxMemoryAllocationSize: 0,
+            };
             let mut sg = SubgroupProps { sType: ST_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES, pNext: &mut m3 as *mut _ as *mut c_void, subgroupSize: 0, supportedStages: 0, supportedOperations: 0, quadOperationsInAllStages: 0 };
             let mut p2 = PhysProps2 { sType: ST_PHYSICAL_DEVICE_PROPERTIES_2, pNext: &mut sg as *mut _ as *mut c_void, props: [0; 824] };
             get_props2(phys, &mut p2);
-            let mut mp = [0u8; 520];
-            get_memprops(phys, mp.as_mut_ptr());
-            let ntypes = u32_at(&mp, 0) as usize;
-            let nheaps = u32_at(&mp, 260) as usize;
-            let mem_types = (0..ntypes).map(|i| MemType { flags: u32_at(&mp, 4 + i * 8), heap: u32_at(&mp, 8 + i * 8) }).collect();
-            let heaps = (0..nheaps).map(|i| Heap { size: u64_at(&mp, 264 + i * 16), flags: u32_at(&mp, 272 + i * 16) }).collect();
+
+            let mut sg_feat = SubgroupSizeControlFeatures {
+                sType: ST_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES,
+                pNext: null_mut(),
+                subgroupSizeControl: 0,
+                computeFullSubgroups: 0,
+            };
+            if can_query_1_3 && !get_feat2_ptr.is_null() {
+                let get_feat2: unsafe extern "system" fn(usize, *mut PhysFeatures2) = std::mem::transmute(get_feat2_ptr);
+                let mut f2 = PhysFeatures2 { sType: ST_PHYSICAL_DEVICE_FEATURES_2, pNext: &mut sg_feat as *mut _ as *mut c_void, features: [0; 55] };
+                get_feat2(phys, &mut f2);
+            }
+            let subgroup_size_control = can_query_1_3
+                && sg_feat.subgroupSizeControl != 0
+                && sg_feat.computeFullSubgroups != 0
+                && (sg_ctl.requiredSubgroupSizeStages & 0x20) != 0;
+
+            let mut mp = AlignedBytes([0u8; 520]);
+            get_memprops(phys, mp.0.as_mut_ptr());
+            let ntypes = u32_at(&mp.0, 0) as usize;
+            let nheaps = u32_at(&mp.0, 260) as usize;
+            let mem_types = (0..ntypes).map(|i| MemType { flags: u32_at(&mp.0, 4 + i * 8), heap: u32_at(&mp.0, 8 + i * 8) }).collect();
+            let heaps = (0..nheaps).map(|i| Heap { size: u64_at(&mp.0, 264 + i * 16), flags: u32_at(&mp.0, 272 + i * 16) }).collect();
             // VK_SHADER_STAGE_COMPUTE_BIT = 0x20, VK_SUBGROUP_FEATURE_SHUFFLE_BIT = 0x10, VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT = 0x20.
-            // NVIDIA (0x10de, fixed warp=32) and AMD (0x1002, fixed wave=32/64) guarantee all 16 KawPoW lanes share one subgroup;
-            // Intel (0x8086) can dynamically spill high-register shaders down to SIMD8, so keep shared-mem broadcast on Intel.
-            let vendor_id = u32_at(&props, 8);
-            let subgroup_shuffle = sg.subgroupSize >= 16 && (sg.supportedStages & 0x20) != 0 && (sg.supportedOperations & 0x30) == 0x30 && vendor_id != 0x8086;
+            let vendor_id = u32_at(&props.0, 8);
+            let subgroup_shuffle_capable = (sg.supportedStages & 0x20) != 0
+                && (sg.supportedOperations & 0x30) == 0x30
+                && (sg.subgroupSize >= 16 || (subgroup_size_control && sg_ctl.maxSubgroupSize >= 16));
+            // On Intel (0x8086), subgroup shuffle requires Vulkan 1.3 subgroupSizeControl with requiredSubgroupSize=16
+            // so high-register shaders cannot spill down to SIMD8; we benchmark both paths and keep default safe everywhere.
+            let intel_req16_ok = subgroup_size_control && sg_ctl.minSubgroupSize <= 16 && sg_ctl.maxSubgroupSize >= 16;
+            let subgroup_shuffle = subgroup_shuffle_capable && (vendor_id != 0x8086 || intel_req16_ok);
             let info = DeviceInfo {
                 name,
-                vendor_id: u32_at(&props, 8),
-                device_type: u32_at(&props, 16),
-                api_version: u32_at(&props, 0),
-                max_storage_buffer_range: u32_at(&props, lim + 28),
-                max_compute_shared: u32_at(&props, lim + 216),
-                max_wg_invocations: u32_at(&props, lim + 232),
-                max_wg_size: [u32_at(&props, lim + 236), u32_at(&props, lim + 240), u32_at(&props, lim + 244)],
-                max_push_constants: u32_at(&props, lim + 32),
+                vendor_id,
+                device_type: u32_at(&props.0, 16),
+                api_version: dev_api,
+                max_storage_buffer_range: u32_at(&props.0, lim + 28),
+                max_compute_shared: u32_at(&props.0, lim + 216),
+                max_wg_count: [u32_at(&props.0, lim + 220), u32_at(&props.0, lim + 224), u32_at(&props.0, lim + 228)],
+                max_wg_invocations: u32_at(&props.0, lim + 232),
+                max_wg_size: [u32_at(&props.0, lim + 236), u32_at(&props.0, lim + 240), u32_at(&props.0, lim + 244)],
+                max_push_constants: u32_at(&props.0, lim + 32),
                 max_alloc_size: m3.maxMemoryAllocationSize,
                 mem_types,
                 heaps,
-                timestamp_period: f32::from_bits(u32_at(&props, lim + 424)),
+                timestamp_period: f32::from_bits(u32_at(&props.0, lim + 424)),
                 subgroup_size: sg.subgroupSize,
                 subgroup_shuffle,
+                subgroup_shuffle_capable,
+                subgroup_size_control,
+                min_subgroup_size: sg_ctl.minSubgroupSize,
+                max_subgroup_size: sg_ctl.maxSubgroupSize,
             };
 
             let mut nq = 0u32;
@@ -596,9 +723,15 @@ impl Vk {
             let fam = qf.iter().position(|q| q.queueFlags & 2 != 0 && q.queueFlags & 1 == 0).or_else(|| qf.iter().position(|q| q.queueFlags & 2 != 0)).ok_or("no compute queue family")? as u32;
             let prio = 1.0f32;
             let qci = DeviceQueueCreateInfo { sType: ST_DEVICE_QUEUE_CREATE_INFO, pNext: null(), flags: 0, queueFamilyIndex: fam, queueCount: 1, pQueuePriorities: &prio };
+            let mut sg_enable = SubgroupSizeControlFeatures {
+                sType: ST_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES,
+                pNext: null_mut(),
+                subgroupSizeControl: 1,
+                computeFullSubgroups: 1,
+            };
             let dci = DeviceCreateInfo {
                 sType: ST_DEVICE_CREATE_INFO,
-                pNext: null(),
+                pNext: if subgroup_size_control { &mut sg_enable as *mut _ as *const c_void } else { null() },
                 flags: 0,
                 queueCreateInfoCount: 1,
                 pQueueCreateInfos: &qci,
@@ -643,16 +776,54 @@ impl Vk {
             check((self.f.CreateBuffer)(self.device, &bci, null(), &mut b), "vkCreateBuffer")?;
             let mut req = MemoryRequirements::default();
             (self.f.GetBufferMemoryRequirements)(self.device, b, &mut req);
-            let ti = self.find_mem(req.memoryTypeBits, want, avoid).ok_or("no suitable memory type")?;
+            let Some(ti) = self.find_mem(req.memoryTypeBits, want, avoid) else {
+                (self.f.DestroyBuffer)(self.device, b, null());
+                return Err("no suitable memory type".into());
+            };
             let ai = MemoryAllocateInfo { sType: ST_MEMORY_ALLOCATE_INFO, pNext: null(), allocationSize: req.size, memoryTypeIndex: ti };
             let mut m = 0;
-            check((self.f.AllocateMemory)(self.device, &ai, null(), &mut m), &format!("vkAllocateMemory({} MiB)", req.size >> 20))?;
-            check((self.f.BindBufferMemory)(self.device, b, m, 0), "vkBindBufferMemory")?;
+            if let Err(e) = check((self.f.AllocateMemory)(self.device, &ai, null(), &mut m), &format!("vkAllocateMemory({} MiB)", req.size >> 20)) {
+                (self.f.DestroyBuffer)(self.device, b, null());
+                return Err(e);
+            }
+            if let Err(e) = check((self.f.BindBufferMemory)(self.device, b, m, 0), "vkBindBufferMemory") {
+                (self.f.DestroyBuffer)(self.device, b, null());
+                (self.f.FreeMemory)(self.device, m, null());
+                return Err(e);
+            }
             let mut ptr = null_mut();
             if map {
-                check((self.f.MapMemory)(self.device, m, 0, size, 0, &mut ptr), "vkMapMemory")?;
+                if let Err(e) = check((self.f.MapMemory)(self.device, m, 0, size, 0, &mut ptr), "vkMapMemory") {
+                    (self.f.DestroyBuffer)(self.device, b, null());
+                    (self.f.FreeMemory)(self.device, m, null());
+                    return Err(e);
+                }
             }
             Ok(Buf { buf: b, mem: m, size, ptr: ptr as *mut u8 })
+        }
+    }
+
+    /// Bounded fence wait (never `u64::MAX`) returning a recoverable `Err` on GPU hang or `VK_ERROR_DEVICE_LOST`.
+    pub fn wait_fence(&self, fence: Handle, timeout: std::time::Duration) -> Result<(), String> {
+        let started = std::time::Instant::now();
+        let slice_ns: u64 = 250_000_000; // 250 ms slices
+        loop {
+            let rem = timeout.saturating_sub(started.elapsed());
+            let wait_ns = (rem.as_nanos().min(slice_ns as u128)) as u64;
+            let r = unsafe { (self.f.WaitForFences)(self.device, 1, &fence, 1, wait_ns.max(1)) };
+            if r == SUCCESS {
+                return Ok(());
+            }
+            if r == TIMEOUT {
+                if started.elapsed() >= timeout {
+                    return Err(format!(
+                        "vkWaitForFences timed out after {:.1} s (possible GPU hang)",
+                        timeout.as_secs_f64()
+                    ));
+                }
+                continue;
+            }
+            return check(r, "vkWaitForFences");
         }
     }
     pub fn free_buffer(&self, b: &Buf) {
@@ -684,5 +855,92 @@ impl Vk {
     }
     pub fn instance(&self) -> usize {
         self.instance
+    }
+}
+
+/// Size in bytes of the primary DEVICE_LOCAL VRAM heap suitable for DAG allocation (ignoring host-RAM heaps).
+pub fn device_local_heap_bytes(heaps: &[Heap], mem_types: &[MemType]) -> u64 {
+    // 1. Prefer DEVICE_LOCAL heaps backed by pure non-HOST_VISIBLE memory types (excludes small PCIe BAR heaps and host RAM heaps).
+    let pure_dl = mem_types
+        .iter()
+        .filter(|t| (t.flags & MEM_DEVICE_LOCAL) != 0 && (t.flags & MEM_HOST_VISIBLE) == 0)
+        .filter_map(|t| heaps.get(t.heap as usize))
+        .filter(|h| (h.flags & MEM_DEVICE_LOCAL) != 0)
+        .map(|h| h.size)
+        .max()
+        .unwrap_or(0);
+    if pure_dl > 0 {
+        return pure_dl;
+    }
+    // 2. UMA iGPUs / full-ReBAR GPUs where all DEVICE_LOCAL types are also HOST_VISIBLE.
+    let any_dl_typed = mem_types
+        .iter()
+        .filter(|t| (t.flags & MEM_DEVICE_LOCAL) != 0)
+        .filter_map(|t| heaps.get(t.heap as usize))
+        .filter(|h| (h.flags & MEM_DEVICE_LOCAL) != 0)
+        .map(|h| h.size)
+        .max()
+        .unwrap_or(0);
+    if any_dl_typed > 0 {
+        return any_dl_typed;
+    }
+    // 3. Any heap marked VK_MEMORY_HEAP_DEVICE_LOCAL_BIT (0x1).
+    let any_dl_heap = heaps
+        .iter()
+        .filter(|h| (h.flags & MEM_DEVICE_LOCAL) != 0)
+        .map(|h| h.size)
+        .max()
+        .unwrap_or(0);
+    if any_dl_heap > 0 {
+        return any_dl_heap;
+    }
+    // 4. Software ICD fallback when no heap carries DEVICE_LOCAL.
+    heaps.iter().map(|h| h.size).max().unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_heap_ignores_larger_host_ram_heap() {
+        let gib = 1u64 << 30;
+        let mib = 1u64 << 20;
+        // Discrete 8 GiB GPU on a 32 GiB RAM PC with a 256 MiB BAR heap
+        let heaps = vec![
+            Heap { size: 8 * gib, flags: MEM_DEVICE_LOCAL },
+            Heap { size: 32 * gib, flags: 0 },
+            Heap { size: 256 * mib, flags: MEM_DEVICE_LOCAL },
+        ];
+        let types = vec![
+            MemType { flags: MEM_DEVICE_LOCAL, heap: 0 },
+            MemType { flags: MEM_HOST_VISIBLE | MEM_HOST_COHERENT, heap: 1 },
+            MemType { flags: MEM_DEVICE_LOCAL | MEM_HOST_VISIBLE | MEM_HOST_COHERENT, heap: 2 },
+        ];
+        assert_eq!(device_local_heap_bytes(&heaps, &types), 8 * gib);
+
+        // 4 GiB card on 64 GiB host RAM must report 4 GiB so epoch 622 (~5.86 GiB) is refused cleanly
+        let heaps_4g = vec![
+            Heap { size: 4 * gib, flags: MEM_DEVICE_LOCAL },
+            Heap { size: 64 * gib, flags: 0 },
+        ];
+        let types_4g = vec![
+            MemType { flags: MEM_DEVICE_LOCAL, heap: 0 },
+            MemType { flags: MEM_HOST_VISIBLE | MEM_HOST_COHERENT, heap: 1 },
+        ];
+        assert_eq!(device_local_heap_bytes(&heaps_4g, &types_4g), 4 * gib);
+
+        // UMA iGPU (Iris Xe): single 8034 MiB device-local heap where all types are also host-visible
+        let heaps_uma = vec![Heap { size: 8034 * mib, flags: MEM_DEVICE_LOCAL }];
+        let types_uma = vec![MemType { flags: MEM_DEVICE_LOCAL | MEM_HOST_VISIBLE | MEM_HOST_COHERENT, heap: 0 }];
+        assert_eq!(device_local_heap_bytes(&heaps_uma, &types_uma), 8034 * mib);
+    }
+
+    #[test]
+    fn vk_result_formats_device_lost_and_timeout_clearly() {
+        let lost = format_vk_result(-4);
+        assert!(lost.to_ascii_lowercase().contains("device lost"), "expected device lost description, got {}", lost);
+        let oom = format_vk_result(-2);
+        assert!(oom.to_ascii_lowercase().contains("out of device memory"), "expected OOM description, got {}", oom);
     }
 }

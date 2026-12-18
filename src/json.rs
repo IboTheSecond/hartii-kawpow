@@ -44,10 +44,25 @@ pub fn escape(s: &str) -> String {
     o
 }
 
+pub const MAX_DEPTH: usize = 32;
+
+/// Strip ASCII/Unicode control characters (including newlines, carriage returns, ESC/CSI) from untrusted strings before terminal logging.
+pub fn sanitize_terminal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_control() {
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 pub fn parse(s: &str) -> Result<Json, String> {
     let b = s.as_bytes();
     let mut p = 0usize;
-    let v = value(b, &mut p)?;
+    let v = value(b, &mut p, 0)?;
     ws(b, &mut p);
     if p != b.len() {
         return Err("trailing characters".into());
@@ -59,7 +74,7 @@ fn ws(b: &[u8], p: &mut usize) {
         *p += 1;
     }
 }
-fn value(b: &[u8], p: &mut usize) -> Result<Json, String> {
+fn value(b: &[u8], p: &mut usize, depth: usize) -> Result<Json, String> {
     ws(b, p);
     if *p >= b.len() {
         return Err("unexpected end".into());
@@ -70,6 +85,9 @@ fn value(b: &[u8], p: &mut usize) -> Result<Json, String> {
         b'f' => lit(b, p, "false", Json::Bool(false)),
         b'"' => Ok(Json::Str(string(b, p)?)),
         b'[' => {
+            if depth >= MAX_DEPTH {
+                return Err("JSON nesting too deep".into());
+            }
             *p += 1;
             let mut v = vec![];
             ws(b, p);
@@ -78,7 +96,7 @@ fn value(b: &[u8], p: &mut usize) -> Result<Json, String> {
                 return Ok(Json::Arr(v));
             }
             loop {
-                v.push(value(b, p)?);
+                v.push(value(b, p, depth + 1)?);
                 ws(b, p);
                 match b.get(*p) {
                     Some(b',') => *p += 1,
@@ -91,6 +109,9 @@ fn value(b: &[u8], p: &mut usize) -> Result<Json, String> {
             }
         }
         b'{' => {
+            if depth >= MAX_DEPTH {
+                return Err("JSON nesting too deep".into());
+            }
             *p += 1;
             let mut v = vec![];
             ws(b, p);
@@ -106,7 +127,7 @@ fn value(b: &[u8], p: &mut usize) -> Result<Json, String> {
                     return Err("expected :".into());
                 }
                 *p += 1;
-                v.push((k, value(b, p)?));
+                v.push((k, value(b, p, depth + 1)?));
                 ws(b, p);
                 match b.get(*p) {
                     Some(b',') => *p += 1,
@@ -188,5 +209,30 @@ mod tests {
         assert_eq!(p[3].as_f64(), Some(4669902.0));
         assert_eq!(p[2].as_bool(), Some(true));
         assert_eq!(escape("a\"b\n"), "\"a\\\"b\\n\"");
+    }
+    #[test]
+    fn rejects_excessive_nesting_depth() {
+        let ok_nested = format!("{}1{}", "[".repeat(16), "]".repeat(16));
+        assert!(parse(&ok_nested).is_ok());
+        let too_deep_arr = format!("{}1{}", "[".repeat(64), "]".repeat(64));
+        assert!(parse(&too_deep_arr).is_err(), "64-deep array must exceed recursion limit");
+        let mut too_deep_obj = String::new();
+        for _ in 0..40 {
+            too_deep_obj.push_str("{\"a\":");
+        }
+        too_deep_obj.push('1');
+        for _ in 0..40 {
+            too_deep_obj.push('}');
+        }
+        assert!(parse(&too_deep_obj).is_err(), "40-deep object must exceed recursion limit");
+    }
+    #[test]
+    fn sanitize_terminal_strips_controls_and_escapes() {
+        let raw = "Low diff\n25.000 MH/s\rshare accepted\x1b[2J\x7f\u{009b}31m";
+        let clean = sanitize_terminal(raw);
+        assert!(!clean.contains('\n') && !clean.contains('\r'), "newlines must be stripped: {:?}", clean);
+        assert!(!clean.contains('\x1b') && !clean.contains('\u{009b}'), "ANSI escapes must be stripped: {:?}", clean);
+        assert!(!clean.chars().any(|c| c.is_control()), "all control chars must be stripped: {:?}", clean);
+        assert!(clean.contains("Low diff"));
     }
 }

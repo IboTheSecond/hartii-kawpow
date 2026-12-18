@@ -1,4 +1,4 @@
-# height headerHash(display hex) nonce mixHash bits -- 15 real Ravencoin mainnet blocks (epoch 396); facts taken from go-quai consensus/kawpow/real_blocks_test.go
+# height headerHash(sha256d internal order, go-quai real_blocks_test.go) nonce mixHash(go-quai reference for col 2) bits -- 15 real Ravencoin mainnet blocks (epoch 396); reversed to production display order in cpu_reference.rs to verify on-chain targets
 2976194 de5c89c8f378529b5afb71baca3807ce6128c6dc55a9a50245083f917a4dc0d5 863f502af7e5e397 8b8f4943ded1d7c80a8a51f81c9b17f70bd011b977d8e4cafa464bde49673703 1b00c7e9
 2976195 5c20d903d20e28fcd10efdaf5d2b469a66d6f2fb077e0e8014b0195eed45bcfe c900018c8058c766 b205f3f943b71c1ac92663fd1b24c6d14b0b649d3b6b23f3b4031d87bb0aabfa 1b00c8ac
 2976184 9049a62b7144277a45f554b329cc01c4e466c9a20ce6c74d5d241481b603d958 fa000000a643e1b7 fdbf7787315de556f4281f5433a591b5645abf446f8353840ceb0c494a3d15d1 1b00bffc

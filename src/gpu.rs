@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 const PC_SIZE: u32 = 48;
 const STORAGE: u32 = 7;
 const COMPUTE: u32 = 0x20;
+pub const DEFAULT_FENCE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// A compiled search pipeline for one period.
 pub struct Kernel {
@@ -19,6 +20,7 @@ pub struct Kernel {
     pub module: Handle,
     pub compile_ms: u128,
     pub cached_spv: bool,
+    pub subgroup_shuffle: bool,
 }
 
 /// Everything needed to build period kernels. Cheap to clone; usable from a background thread
@@ -32,17 +34,72 @@ pub struct KernelFactory {
     pub local: u32,
     pub layout: Layout,
     pub opt: bool,
+    pub subgroup_override: Option<bool>,
 }
 impl KernelFactory {
+    pub fn effective_subgroup_shuffle(&self) -> bool {
+        self.subgroup_override.unwrap_or(self.vk.info.subgroup_shuffle)
+    }
     pub fn build(&self, period: u64) -> Result<Kernel, String> {
+        self.build_with_shuffle(period, self.effective_subgroup_shuffle())
+    }
+    pub fn build_with_shuffle(&self, period: u64, subgroup_shuffle: bool) -> Result<Kernel, String> {
         let t = Instant::now();
         let prog = Program::generate(period);
-        let src = glsl::search_shader(&prog, &SearchParams { local_size: self.local, layout: self.layout, subgroup_shuffle: self.vk.info.subgroup_shuffle });
-        let key = format!("search-p{}-l{}-d{}-c{}", period, self.local, self.layout.dataset_bytes, self.layout.chunk_shift);
+        let src = glsl::search_shader(&prog, &SearchParams { local_size: self.local, layout: self.layout, subgroup_shuffle });
+        let key = format!(
+            "search-p{}-l{}-d{}-c{}-sg{}",
+            period,
+            self.local,
+            self.layout.dataset_bytes,
+            self.layout.chunk_shift,
+            u8::from(subgroup_shuffle)
+        );
         let (spv, cached) = compile::compile(&self.glslc, &src, &key, &self.cache_dir, self.opt)?;
-        let module = self.vk.shader_module(&spv)?;
-        let pipeline = make_pipeline(&self.vk, module, self.pipe_layout)?;
-        Ok(Kernel { period, pipeline, module, compile_ms: t.elapsed().as_millis(), cached_spv: cached })
+        match self.vk.shader_module(&spv).and_then(|m| match make_pipeline_search(&self.vk, m, self.pipe_layout, subgroup_shuffle, self.local) {
+            Ok(p) => Ok((m, p)),
+            Err(e) => {
+                unsafe { (self.vk.f.DestroyShaderModule)(self.vk.device, m, null()) };
+                Err(e)
+            }
+        }) {
+            Ok((module, pipeline)) => Ok(Kernel {
+                period,
+                pipeline,
+                module,
+                compile_ms: t.elapsed().as_millis(),
+                cached_spv: cached,
+                subgroup_shuffle,
+            }),
+            Err(_) if cached => {
+                // Corrupt cached SPIR-V payload: clear matching cache files and recompile once from GLSL.
+                if let Ok(rd) = std::fs::read_dir(&self.cache_dir) {
+                    for e in rd.flatten() {
+                        if e.file_name().to_string_lossy().starts_with(&key) {
+                            let _ = std::fs::remove_file(e.path());
+                        }
+                    }
+                }
+                let (spv2, _) = compile::compile(&self.glslc, &src, &key, &self.cache_dir, self.opt)?;
+                let module = self.vk.shader_module(&spv2)?;
+                let pipeline = match make_pipeline_search(&self.vk, module, self.pipe_layout, subgroup_shuffle, self.local) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        unsafe { (self.vk.f.DestroyShaderModule)(self.vk.device, module, null()) };
+                        return Err(e);
+                    }
+                };
+                Ok(Kernel {
+                    period,
+                    pipeline,
+                    module,
+                    compile_ms: t.elapsed().as_millis(),
+                    cached_spv: false,
+                    subgroup_shuffle,
+                })
+            }
+            Err(e) => Err(e),
+        }
     }
     pub fn destroy(&self, k: &Kernel) {
         unsafe {
@@ -53,11 +110,39 @@ impl KernelFactory {
 }
 
 fn make_pipeline(vk: &Vk, module: Handle, layout: Handle) -> Result<Handle, String> {
+    make_pipeline_search(vk, module, layout, false, 64)
+}
+
+fn make_pipeline_search(vk: &Vk, module: Handle, layout: Handle, subgroup_shuffle: bool, local: u32) -> Result<Handle, String> {
+    let req16_intel = subgroup_shuffle
+        && vk.info.subgroup_size_control
+        && vk.info.vendor_id == 0x8086
+        && vk.info.min_subgroup_size <= 16
+        && vk.info.max_subgroup_size >= 16
+        && local % 16 == 0;
+    let req_sg = PipelineShaderStageRequiredSubgroupSizeCreateInfo {
+        sType: ST_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
+        pNext: null(),
+        requiredSubgroupSize: 16,
+    };
+    let full_sg = subgroup_shuffle
+        && vk.info.subgroup_size_control
+        && (req16_intel || (vk.info.subgroup_size >= 16 && local % vk.info.subgroup_size == 0));
+    let stage_flags = if full_sg { PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT } else { 0 };
+    let stage_pnext = if req16_intel { &req_sg as *const _ as *const std::ffi::c_void } else { null() };
     let ci = ComputePipelineCreateInfo {
         sType: ST_COMPUTE_PIPELINE_CREATE_INFO,
         pNext: null(),
         flags: 0,
-        stage: PipelineShaderStageCreateInfo { sType: ST_PIPELINE_SHADER_STAGE_CREATE_INFO, pNext: null(), flags: 0, stage: COMPUTE, module, pName: c"main".as_ptr(), pSpecializationInfo: null() },
+        stage: PipelineShaderStageCreateInfo {
+            sType: ST_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            pNext: stage_pnext,
+            flags: stage_flags,
+            stage: COMPUTE,
+            module,
+            pName: c"main".as_ptr(),
+            pSpecializationInfo: null(),
+        },
         layout,
         basePipelineHandle: 0,
         basePipelineIndex: -1,
@@ -101,6 +186,8 @@ pub struct Engine {
     pub glslc: PathBuf,
     pub cache_dir: PathBuf,
     pub opt: bool,
+    pub subgroup_override: Option<bool>,
+    pub fence_timeout: Duration,
     set_layout: Handle,
     pub pipe_layout: Handle,
     pool: Handle,
@@ -127,14 +214,31 @@ struct DagJob {
 
 impl Engine {
     pub fn new(vk: Arc<Vk>, layout: Layout, local: u32, glslc: PathBuf, cache_dir: PathBuf, opt: bool) -> Result<Engine, String> {
-        if local % 16 != 0 || local > vk.info.max_wg_invocations {
-            return Err(format!("local size {} must be a multiple of 16 and <= {}", local, vk.info.max_wg_invocations));
+        Self::new_with_subgroup(vk, layout, local, glslc, cache_dir, opt, None)
+    }
+
+    pub fn new_with_subgroup(
+        vk: Arc<Vk>,
+        layout: Layout,
+        local: u32,
+        glslc: PathBuf,
+        cache_dir: PathBuf,
+        opt: bool,
+        subgroup_override: Option<bool>,
+    ) -> Result<Engine, String> {
+        if local == 0 || local % 16 != 0 || local > vk.info.max_wg_invocations {
+            return Err(format!("local size {} must be a positive multiple of 16 and <= {}", local, vk.info.max_wg_invocations));
         }
         if layout.chunk_bytes() > vk.info.max_storage_buffer_range as u64 {
             return Err(format!("chunk {} B exceeds maxStorageBufferRange {}", layout.chunk_bytes(), vk.info.max_storage_buffer_range));
         }
-        if vk.info.max_compute_shared < 16384 + 8 * (local / 16) + 4 * local {
-            return Err("not enough compute shared memory".into());
+        let use_shuffle = subgroup_override.unwrap_or(vk.info.subgroup_shuffle);
+        let need_shared = if use_shuffle { 16384 } else { 16384 + 8 * (local / 16) + 12 * local };
+        if vk.info.max_compute_shared < need_shared {
+            return Err(format!(
+                "not enough compute shared memory ({} B needed, device limit {} B)",
+                need_shared, vk.info.max_compute_shared
+            ));
         }
         let nch = layout.chunks();
         unsafe {
@@ -185,12 +289,46 @@ impl Engine {
             }
             let s0 = mk_slot(0)?;
             let s1 = mk_slot(1)?;
-            Ok(Engine { vk, layout, local, glslc, cache_dir, opt, set_layout, pipe_layout, pool, gen_set: sets[0], chunks: vec![], cache_buf: None, cmd_pool, cb_one: cbs[0], fence_one: fences[0], slots: [s0, s1], dag_job: None, qpool })
+            Ok(Engine {
+                vk,
+                layout,
+                local,
+                glslc,
+                cache_dir,
+                opt,
+                subgroup_override,
+                fence_timeout: DEFAULT_FENCE_TIMEOUT,
+                set_layout,
+                pipe_layout,
+                pool,
+                gen_set: sets[0],
+                chunks: vec![],
+                cache_buf: None,
+                cmd_pool,
+                cb_one: cbs[0],
+                fence_one: fences[0],
+                slots: [s0, s1],
+                dag_job: None,
+                qpool,
+            })
         }
     }
 
+    pub fn hashes_per_group(&self) -> u32 {
+        self.local
+    }
+
     pub fn factory(&self) -> KernelFactory {
-        KernelFactory { vk: self.vk.clone(), pipe_layout: self.pipe_layout, glslc: self.glslc.clone(), cache_dir: self.cache_dir.clone(), local: self.local, layout: self.layout, opt: self.opt }
+        KernelFactory {
+            vk: self.vk.clone(),
+            pipe_layout: self.pipe_layout,
+            glslc: self.glslc.clone(),
+            cache_dir: self.cache_dir.clone(),
+            local: self.local,
+            layout: self.layout,
+            opt: self.opt,
+            subgroup_override: self.subgroup_override,
+        }
     }
 
     fn write_bindings(&self, set: Handle, first: u32, bufs: &[&Buf]) {
@@ -214,8 +352,7 @@ impl Engine {
             let si = SubmitInfo { sType: ST_SUBMIT_INFO, pNext: null(), waitSemaphoreCount: 0, pWaitSemaphores: null(), pWaitDstStageMask: null(), commandBufferCount: 1, pCommandBuffers: &self.cb_one, signalSemaphoreCount: 0, pSignalSemaphores: null() };
             check((vk.f.ResetFences)(vk.device, 1, &self.fence_one), "vkResetFences")?;
             check((vk.f.QueueSubmit)(vk.queue, 1, &si, self.fence_one), "vkQueueSubmit")?;
-            let r = (vk.f.WaitForFences)(vk.device, 1, &self.fence_one, 1, u64::MAX);
-            check(r, "vkWaitForFences")
+            vk.wait_fence(self.fence_one, self.fence_timeout)
         }
     }
 
@@ -238,11 +375,17 @@ impl Engine {
     pub fn download(&self, src: &Buf, offset: u64, len: u64) -> Result<Vec<u8>, String> {
         let stage = self.vk.buffer(len.max(256), BUF_TRANSFER_DST, MEM_HOST_VISIBLE | MEM_HOST_COHERENT, true)?;
         let copy = BufferCopy { srcOffset: offset, dstOffset: 0, size: len };
-        self.one_shot(|cb| unsafe {
+        let res = self.one_shot(|cb| unsafe {
             let mb = MemoryBarrier { sType: ST_MEMORY_BARRIER, pNext: null(), srcAccessMask: ACCESS_SHADER_WRITE, dstAccessMask: ACCESS_TRANSFER_READ };
             (self.vk.f.CmdPipelineBarrier)(cb, STAGE_COMPUTE, STAGE_TRANSFER, 0, 1, &mb, 0, null(), 0, null());
             (self.vk.f.CmdCopyBuffer)(cb, src.buf, stage.buf, 1, &copy);
-        })?;
+            let mb_host = MemoryBarrier { sType: ST_MEMORY_BARRIER, pNext: null(), srcAccessMask: ACCESS_TRANSFER_WRITE, dstAccessMask: ACCESS_HOST_READ };
+            (self.vk.f.CmdPipelineBarrier)(cb, STAGE_TRANSFER, STAGE_HOST, 0, 1, &mb_host, 0, null(), 0, null());
+        });
+        if let Err(e) = res {
+            self.vk.free_buffer(&stage);
+            return Err(e);
+        }
         let mut v = vec![0u8; len as usize];
         unsafe { std::ptr::copy_nonoverlapping(stage.ptr, v.as_mut_ptr(), len as usize) };
         self.vk.free_buffer(&stage);
@@ -250,7 +393,9 @@ impl Engine {
     }
 
     pub fn free_dag(&mut self) {
-        self.vk.wait_idle();
+        if self.slots[0].in_flight || self.slots[1].in_flight {
+            self.vk.wait_idle();
+        }
         if let Some(j) = self.dag_job.take() {
             unsafe {
                 (self.vk.f.DestroyPipeline)(self.vk.device, j.pipe, null());
@@ -306,7 +451,9 @@ impl Engine {
     /// `overhead`: expected time the dispatch spends queued behind in-flight mining work; it is subtracted to estimate the real GPU time.
     pub fn dag_step(&mut self, overhead: Duration) -> Result<(Duration, bool), String> {
         let mut j = self.dag_job.take().ok_or("no DAG build in progress")?;
-        let n = j.count.min(j.total - j.first);
+        let max_wg_x = self.vk.info.max_wg_count[0].max(65535) as u64;
+        let max_step_items = (max_wg_x * 64).min(1 << 22).max(1 << 9);
+        let n = j.count.min(max_step_items).min(j.total - j.first);
         let groups = ((n + 63) / 64) as u32;
         let pc = [j.first as u32, n as u32];
         let t = Instant::now();
@@ -344,7 +491,7 @@ impl Engine {
         }
         j.first += n;
         if dt < Duration::from_millis(j.lo_ms) {
-            j.count = (j.count * 2).min(1 << 22);
+            j.count = (j.count * 2).min(max_step_items);
         } else if dt > Duration::from_millis(j.hi_ms) {
             j.count = (j.count / 2).max(1 << 9);
         }
@@ -414,9 +561,17 @@ impl Engine {
     }
 
     pub fn submit(&mut self, s: usize, k: &Kernel, job: &SearchJob, nonce_start: u64, hashes: u32, tag: u64) -> Result<(), String> {
-        let hpg = self.local / 16;
+        let hpg = self.hashes_per_group();
         if hashes % hpg != 0 || hashes == 0 {
             return Err("hashes must be a positive multiple of hashes-per-group".into());
+        }
+        let groups = hashes / hpg;
+        let max_wg_x = self.vk.info.max_wg_count[0].max(65535);
+        if groups > max_wg_x {
+            return Err(format!(
+                "dispatch groupCountX {} exceeds device maxComputeWorkGroupCount[0] {}",
+                groups, max_wg_x
+            ));
         }
         let vk = self.vk.clone();
         let layout = self.pipe_layout;
@@ -438,7 +593,7 @@ impl Engine {
             (vk.f.CmdBindPipeline)(slot.cb, 1, k.pipeline);
             (vk.f.CmdBindDescriptorSets)(slot.cb, 1, layout, 0, 1, &slot.set, 0, null());
             (vk.f.CmdPushConstants)(slot.cb, layout, COMPUTE, 0, PC_SIZE, pc.as_ptr() as *const _);
-            (vk.f.CmdDispatch)(slot.cb, hashes / hpg, 1, 1);
+            (vk.f.CmdDispatch)(slot.cb, groups, 1, 1);
             let mb = MemoryBarrier { sType: ST_MEMORY_BARRIER, pNext: null(), srcAccessMask: ACCESS_SHADER_WRITE, dstAccessMask: ACCESS_HOST_READ };
             (vk.f.CmdPipelineBarrier)(slot.cb, STAGE_COMPUTE, STAGE_HOST, 0, 1, &mb, 0, null(), 0, null());
             check((vk.f.EndCommandBuffer)(slot.cb), "vkEndCommandBuffer")?;
@@ -455,15 +610,15 @@ impl Engine {
         Ok(())
     }
 
-    /// Block until slot `s` finishes; returns raw candidates (GPU claims, not yet CPU-validated) and the number dropped by the result cap.
+    /// Block (with bounded fence timeout) until slot `s` finishes; returns raw candidates and the number dropped by the result cap.
     pub fn collect(&mut self, s: usize) -> Result<(Vec<Candidate>, u32), String> {
         let vk = self.vk.clone();
+        let timeout = self.fence_timeout;
         let slot = &mut self.slots[s];
         if !slot.in_flight {
             return Ok((vec![], 0));
         }
-        let r = unsafe { (vk.f.WaitForFences)(vk.device, 1, &slot.fence, 1, u64::MAX) };
-        check(r, "vkWaitForFences")?;
+        vk.wait_fence(slot.fence, timeout)?;
         slot.in_flight = false;
         let mut v = vec![];
         let count = unsafe { std::ptr::read_volatile(slot.out.ptr as *const u32) };
@@ -480,8 +635,94 @@ impl Engine {
         Ok((v, count.saturating_sub(MAX_RESULTS)))
     }
 
+    /// Fast 1-nonce GPU-vs-CPU known-answer self-check on a compiled period kernel.
+    /// Dispatches 1 workgroup across the 32-bit nonce carry boundary with an open 64-bit target and verifies
+    /// a returned candidate's mix hash against `kawpow::hash_program` on the CPU light DAG (~27 ms at epoch 622).
+    pub fn verify_kernel_kat(
+        &mut self,
+        slot: usize,
+        k: &Kernel,
+        prog: &Program,
+        ctx: &crate::ethash::EpochCtx,
+    ) -> Result<u64, String> {
+        if self.slots[slot].in_flight {
+            return Err("verify_kernel_kat requires an idle slot".into());
+        }
+        let mut hh = [0u8; 32];
+        for (i, b) in hh.iter_mut().enumerate() {
+            *b = (i as u8)
+                .wrapping_mul(37)
+                .wrapping_add((k.period as u8).wrapping_mul(13))
+                .wrapping_add(7);
+        }
+        let hpg = self.hashes_per_group();
+        let nonce_start: u64 = 0x0000_0001_FFFF_FFFF; // lane 0 = 0x1_FFFFFFFF, lanes 1.. cross 32-bit carry to 0x2_00000000+
+        let sj = SearchJob {
+            header_words: header_words(&hh),
+            t0: u32::MAX,
+            t1: u32::MAX,
+        };
+        self.submit(slot, k, &sj, nonce_start, hpg, u64::MAX)?;
+        let (got, _) = self.collect(slot)?;
+        let cand = got
+            .iter()
+            .max_by_key(|c| c.nonce)
+            .ok_or_else(|| format!("period {} KAT failed: GPU returned 0 candidates on open target", k.period))?;
+        if cand.nonce < nonce_start || cand.nonce >= nonce_start + hpg as u64 {
+            return Err(format!(
+                "period {} KAT failed: GPU returned out-of-range nonce {:#x} (expected [{:#x}..{:#x}))",
+                k.period,
+                cand.nonce,
+                nonce_start,
+                nonce_start + hpg as u64
+            ));
+        }
+        let cpu = crate::kawpow::hash_program(
+            prog,
+            &crate::kawpow::LightDag { cache: &ctx.cache },
+            &ctx.cdag,
+            ctx.dataset_bytes,
+            &hh,
+            cand.nonce,
+        );
+        if cand.mix != cpu.mix {
+            return Err(format!(
+                "period {} GPU-vs-CPU KAT mismatch at nonce {:#x} (shuffle={}): GPU mix {} != CPU mix {}",
+                k.period,
+                cand.nonce,
+                k.subgroup_shuffle,
+                crate::kawpow::to_hex(&cand.mix),
+                crate::kawpow::to_hex(&cpu.mix)
+            ));
+        }
+        Ok(cand.nonce)
+    }
+
     pub fn destroy_kernel(&self, k: &Kernel) {
         self.factory().destroy(k)
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        if self.slots[0].in_flight || self.slots[1].in_flight {
+            self.vk.wait_idle();
+        }
+        self.free_dag();
+        unsafe {
+            for s in &self.slots {
+                self.vk.free_buffer(&s.out);
+                (self.vk.f.DestroyFence)(self.vk.device, s.fence, null());
+            }
+            (self.vk.f.DestroyFence)(self.vk.device, self.fence_one, null());
+            if self.qpool != 0 {
+                (self.vk.f.DestroyQueryPool)(self.vk.device, self.qpool, null());
+            }
+            (self.vk.f.DestroyCommandPool)(self.vk.device, self.cmd_pool, null());
+            (self.vk.f.DestroyDescriptorPool)(self.vk.device, self.pool, null());
+            (self.vk.f.DestroyPipelineLayout)(self.vk.device, self.pipe_layout, null());
+            (self.vk.f.DestroyDescriptorSetLayout)(self.vk.device, self.set_layout, null());
+        }
     }
 }
 
